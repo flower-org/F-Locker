@@ -4,7 +4,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import com.flocker.core.FLock;
@@ -19,18 +21,19 @@ import io.vertx.sqlclient.PoolOptions;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Transaction;
-import java.io.IOException;
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
+import io.vertx.sqlclient.Tuple;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -42,15 +45,24 @@ import org.junit.jupiter.api.Test;
  *
  * <p>Runs only when {@code FLOCKER_MYSQL_HOST} is set; also reads {@code FLOCKER_MYSQL_PORT} (3306),
  * {@code FLOCKER_MYSQL_DATABASE}, {@code FLOCKER_MYSQL_USER} and {@code FLOCKER_MYSQL_PASSWORD} (all
- * {@code flocker} by default). It drops and recreates F-Locker's tables ({@code lock}, {@code resource},
- * {@code parenthood}) and a {@code flocker_it_marker} table, so use a scratch database.
+ * {@code flocker} by default). It drops and recreates its tables, F-Locker's with the prefix {@code flocker_it_} and
+ * a {@code flocker_it_marker} table, so use a scratch database. The race tests read
+ * {@code information_schema.INNODB_TRX}, which needs the {@code PROCESS} privilege.
  *
- * <p>The resource tree used: 1 &rarr; 2 &rarr; 3, and 4 on its own.
+ * <p>The Galera tests also need {@code FLOCKER_GALERA_HOST_2} (and {@code FLOCKER_GALERA_PORT_2}, by default the
+ * first member's port): a second member of the same cluster as {@code FLOCKER_MYSQL_HOST}.
+ *
+ * <p>Each test starts with the hierarchy 1 &rarr; 2 &rarr; 3, and 4 on its own, all unlocked.
  */
 public class MySqlFLockerEngineIT {
+    private static final FLockerTables TABLES = FLockerTables.withPrefix("flocker_it_");
+    private static final String LOCK = "`" + TABLES.lock() + "`";
+    private static final String RESOURCE = "`" + TABLES.resource() + "`";
+    private static final String PARENTHOOD = "`" + TABLES.parenthood() + "`";
     private static final String MARKER = "flocker_it_marker";
 
-    private static Vertx vertx;
+    @Nullable private static Vertx vertx;
+    @Nullable private static MySQLConnectOptions options;
     private static Pool pool;
     private static MySqlFLockerEngine engine;
 
@@ -59,18 +71,18 @@ public class MySqlFLockerEngineIT {
         String host = System.getenv("FLOCKER_MYSQL_HOST");
         assumeTrue(host != null, "FLOCKER_MYSQL_HOST not set");
         vertx = Vertx.vertx();
-        MySQLConnectOptions options = new MySQLConnectOptions()
+        options = new MySQLConnectOptions()
                 .setHost(host)
                 .setPort(Integer.parseInt(env("FLOCKER_MYSQL_PORT", "3306")))
                 .setDatabase(env("FLOCKER_MYSQL_DATABASE", "flocker"))
                 .setUser(env("FLOCKER_MYSQL_USER", "flocker"))
                 .setPassword(env("FLOCKER_MYSQL_PASSWORD", "flocker"));
         pool = MySQLBuilder.pool().with(new PoolOptions().setMaxSize(4)).connectingTo(options).using(vertx).build();
-        engine = new MySqlFLockerEngine(pool);
-        for (String table : List.of("parenthood", "resource", "`lock`", MARKER)) {
+        engine = new MySqlFLockerEngine(pool, TABLES);
+        for (String table : List.of(PARENTHOOD, RESOURCE, LOCK, MARKER)) {
             sql("DROP TABLE IF EXISTS " + table);
         }
-        for (String statement : schemaStatements()) {
+        for (String statement : TABLES.createStatements()) {
             sql(statement);
         }
         sql("CREATE TABLE " + MARKER + " (id BIGINT NOT NULL PRIMARY KEY) ENGINE = InnoDB");
@@ -88,13 +100,17 @@ public class MySqlFLockerEngineIT {
 
     @BeforeEach
     void resetRows() throws Exception {
-        sql("DELETE FROM parenthood");
-        sql("DELETE FROM resource");
-        sql("DELETE FROM `lock`");
+        sql("DELETE FROM " + PARENTHOOD);
+        sql("DELETE FROM " + RESOURCE);
+        sql("DELETE FROM " + LOCK);
         sql("DELETE FROM " + MARKER);
-        sql("INSERT INTO resource (resource_id) VALUES (1), (2), (3), (4)");
-        sql("INSERT INTO parenthood (parent_resource_id, child_resource_id) VALUES (1, 2), (2, 3)");
+        engine.createResource(1L, List.of()).get();
+        engine.createResource(2L, List.of(1L)).get();
+        engine.createResource(3L, List.of(2L)).get();
+        engine.createResource(4L, List.of()).get();
     }
+
+    // ---- Locking ----
 
     /** The pool-based methods, each in a transaction of its own, delegating to the overloads. */
     @Test
@@ -108,17 +124,23 @@ public class MySqlFLockerEngineIT {
         assertEquals(a, lockOf(engine.getResource(3L).get()));
         assertEquals(List.of(1L), engine.getResource(2L).get().parentIds());
         assertEquals(List.of(2L, 3L), engine.getResource(1L).get().descendantIds());
+        assertEquals(List.of(3L, 1L), ids(engine.getResources(List.of(3L, 1L)).get()));
 
         // A descendant is locked by a: b can't take it, or its ancestors
         assertConflict(engine.lockResource(2L, b), 2L, a);
         assertEquals(List.of(4L), ids(engine.lockResource(4L, b).get()));
 
-        // Only what the given lock holds is unlocked
+        // Only what the given lock holds is unlocked; below a locked ancestor, nothing is
         engine.unlockResource(1L, b).get();
         assertEquals(Map.of(1L, a, 2L, a, 3L, a, 4L, b), locks());
-        engine.unlockResource(2L, a).get();
-        assertEquals(Map.of(1L, a, 4L, b), locks());
-        assertEquals(List.of(1L), ids(engine.unlockAll(a).get()));
+        assertFailsWith(HierarchyConflictException.class, engine.unlockResource(2L, a));
+        assertEquals(Map.of(1L, a, 2L, a, 3L, a, 4L, b), locks());
+        assertEquals(List.of(1L, 2L, 3L), ids(engine.unlockResource(1L, a).get()));
+        assertEquals(Map.of(4L, b), locks());
+
+        // A descendant on its own, while its ancestors are unlocked
+        engine.lockResource(2L, a).get();
+        assertEquals(List.of(2L, 3L), ids(engine.unlockAll(a).get()));
         assertEquals(List.of(), ids(engine.unlockAll(a).get()));
         assertEquals(Map.of(4L, b), locks());
 
@@ -126,6 +148,9 @@ public class MySqlFLockerEngineIT {
         assertEquals(a, engine.deleteLock(a).get());
         assertEquals(List.of(b), lockIds());
         assertFailsWith(NoSuchElementException.class, engine.getResource(99L));
+        assertFailsWith(NoSuchElementException.class, engine.lockResource(99L, b));
+        assertFailsWith(NoSuchElementException.class, engine.lockResource(1L, a));
+        assertEquals(Map.of(), locks());
     }
 
     /** Locks taken in the caller's transaction commit together with the caller's own writes. */
@@ -181,26 +206,6 @@ public class MySqlFLockerEngineIT {
         assertEquals(Map.of(3L, a, 4L, b), locks());
     }
 
-    /**
-     * A descendant an edge names but that has no row fails the lock before it writes anything, like a conflict: the
-     * caller may commit, and nothing is locked.
-     */
-    @Test
-    void aMissingDescendantFailsBeforeWriting() throws Exception {
-        sql("INSERT INTO parenthood (parent_resource_id, child_resource_id) VALUES (3, 99)");
-        long lock = engine.createLock().get();
-
-        await(pool.withTransaction(tx -> engine.lockResource(tx, 1L, lock)
-                .<Void>transform(ar -> {
-                    assertTrue(ar.failed());
-                    assertInstanceOf(NoSuchElementException.class, ar.cause());
-                    return Future.succeededFuture();
-                })));
-        assertEquals(Map.of(), locks());
-        assertFailsWith(NoSuchElementException.class, engine.lockResource(1L, lock));
-        assertEquals(Map.of(), locks());
-    }
-
     /** Releasing everything a lock holds and deleting it, in one transaction: the order a cleanup needs. */
     @Test
     void unlockAllThenDeleteLockInOneTransaction() throws Exception {
@@ -216,7 +221,7 @@ public class MySqlFLockerEngineIT {
         assertEquals(Map.of(), locks());
     }
 
-    /** Without a transaction, FOR UPDATE would protect nothing: every overload refuses, and writes nothing. */
+    /** Without a transaction, row locks would protect nothing: every overload refuses, and writes nothing. */
     @Test
     void overloadsRejectAConnectionWithoutATransaction() throws Exception {
         long lock = engine.createLock().get();
@@ -229,63 +234,416 @@ public class MySqlFLockerEngineIT {
                     c -> engine.unlockResource(c, 1L, lock),
                     c -> engine.unlockAll(c, lock),
                     engine::createLock,
-                    c -> engine.deleteLock(c, lock));
+                    c -> engine.deleteLock(c, lock),
+                    c -> engine.createResource(c, 5L, List.of(3L)),
+                    c -> engine.deleteResource(c, 3L, lock),
+                    c -> engine.deleteUnlockedResource(c, 3L));
             for (Function<SqlConnection, Future<?>> call : calls) {
-                assertFailsWith(IllegalStateException.class, call.apply(conn).toCompletionStage().toCompletableFuture());
+                assertFailsWith(
+                        IllegalStateException.class, call.apply(conn).toCompletionStage().toCompletableFuture());
             }
         } finally {
             await(conn.close());
         }
         assertEquals(List.of(lock), lockIds());
         assertEquals(Map.of(), locks());
+        assertEquals(List.of(1L, 2L, 3L, 4L), resourceIds());
+    }
+
+    // ---- The hierarchy ----
+
+    /** A new resource takes the one lock among its parents; parents held by different locks are refused. */
+    @Test
+    void aChildTakesItsParentsLock() throws Exception {
+        long a = engine.createLock().get();
+        long b = engine.createLock().get();
+        for (long root = 21; root <= 24; root++) {
+            engine.createResource(root, List.of()).get();
+        }
+        engine.lockResource(21L, a).get();
+        engine.lockResource(22L, a).get();
+        engine.lockResource(23L, b).get();
+
+        assertNull(lockOf(engine.createResource(31L, List.of(24L, 4L)).get()));
+        assertEquals(a, lockOf(engine.createResource(32L, List.of(21L, 22L)).get()));
+        assertEquals(a, lockOf(engine.createResource(33L, List.of(24L, 21L)).get()));
+        assertEquals(List.of(21L, 24L), engine.getResource(33L).get().parentIds());
+
+        // Refused before writing: the caller carries on
+        long version21 = hierarchyVersion(21L);
+        await(pool.withTransaction(tx -> engine.createResource(tx, 34L, List.of(21L, 23L))
+                .<Void>transform(ar -> {
+                    assertInstanceOf(HierarchyConflictException.class, ar.cause());
+                    return tx.query("INSERT INTO " + MARKER + " VALUES (1)").execute().mapEmpty();
+                })));
+        assertEquals(1L, count(MARKER));
+        assertFalse(resourceIds().contains(34L));
+        assertEquals(version21, hierarchyVersion(21L));
+        assertEquals(Map.of(21L, a, 22L, a, 23L, b, 32L, a, 33L, a), locks());
+    }
+
+    @Test
+    void creationIsRefusedForBadParentsOrAnExistingResource() throws Exception {
+        assertFailsWith(IllegalStateException.class, engine.createResource(1L, List.of()));
+        assertFailsWith(IllegalStateException.class, engine.createResource(3L, List.of(1L)));
+        assertFailsWith(NoSuchElementException.class, engine.createResource(5L, List.of(3L, 99L)));
+        assertFailsWith(IllegalArgumentException.class, engine.createResource(5L, List.of(5L)));
+        assertEquals(List.of(1L, 2L, 3L, 4L), resourceIds());
+        assertEquals(List.of("1->2", "2->3"), edges());
+
+        // The schema refuses a dangling edge too
+        ExecutionException dangling = assertFailsWith(MySQLException.class, pool
+                .query("INSERT INTO " + PARENTHOOD + " (parent_resource_id, child_resource_id) VALUES (3, 99)")
+                .execute().toCompletionStage().toCompletableFuture());
+        assertEquals(1452, ((MySQLException) dangling.getCause()).getErrorCode());
+    }
+
+    /** A descendant shared by two parents is locked, listed and unlocked once. */
+    @Test
+    void aDiamondLocksItsSharedDescendantOnce() throws Exception {
+        long a = engine.createLock().get();
+        long b = engine.createLock().get();
+        engine.createResource(10L, List.of()).get();
+        engine.createResource(11L, List.of(10L)).get();
+        engine.createResource(12L, List.of(10L)).get();
+        engine.createResource(13L, List.of(12L, 11L)).get();
+
+        assertEquals(List.of(10L, 11L, 12L, 13L), ids(engine.lockResource(10L, a).get()));
+        assertEquals(List.of(11L, 12L), engine.getResource(13L).get().parentIds());
+        assertEquals(List.of(11L, 12L, 13L), engine.getResource(10L).get().descendantIds());
+        assertFailsWith(HierarchyConflictException.class, engine.unlockResource(13L, a));
+        assertEquals(List.of(10L, 11L, 12L, 13L), ids(engine.unlockResource(10L, a).get()));
+        assertEquals(Map.of(), locks());
+
+        // Through one parent, while the other is unlocked
+        assertEquals(List.of(11L, 13L), ids(engine.lockResource(11L, a).get()));
+        assertConflict(engine.lockResource(12L, b), 13L, a);
+        engine.unlockResource(11L, a).get();
+        assertEquals(Map.of(), locks());
     }
 
     /**
-     * A competing lock waits for the caller's uncommitted one, on the resource rows it locked {@code FOR UPDATE},
-     * then sees the conflict once it commits.
+     * An unlock that would leave a locked resource with an unlocked descendant is refused before writing, whether
+     * the locked parent is an ancestor of the resource unlocked, or another parent of one of its descendants.
      */
+    @Test
+    void anUnlockBelowALockedParentIsRefused() throws Exception {
+        long a = engine.createLock().get();
+        engine.createResource(11L, List.of()).get();
+        engine.createResource(12L, List.of()).get();
+        engine.lockResource(11L, a).get();
+        engine.lockResource(12L, a).get();
+        engine.createResource(13L, List.of(11L, 12L)).get();
+        engine.lockResource(1L, a).get();
+        Map<Long, Long> before = Map.of(1L, a, 2L, a, 3L, a, 11L, a, 12L, a, 13L, a);
+        assertEquals(before, locks());
+
+        await(pool.withTransaction(tx -> engine.unlockResource(tx, 2L, a)
+                .<Void>transform(ar -> {
+                    assertInstanceOf(HierarchyConflictException.class, ar.cause());
+                    return engine.unlockResource(tx, 11L, a).transform(ar2 -> {
+                        assertInstanceOf(HierarchyConflictException.class, ar2.cause());
+                        return tx.query("INSERT INTO " + MARKER + " VALUES (1)").execute().mapEmpty();
+                    });
+                })));
+        assertEquals(1L, count(MARKER));
+        assertEquals(before, locks());
+
+        // unlockAll releases everything a lock holds, keeping the rule
+        engine.unlockAll(a).get();
+        assertEquals(Map.of(), locks());
+    }
+
+    /** Only leaves are deleted, and only by their exact owner, or as unlocked. Parents' versions are bumped. */
+    @Test
+    void deletionNeedsALeafAndExactOwnership() throws Exception {
+        long a = engine.createLock().get();
+        long b = engine.createLock().get();
+        engine.lockResource(1L, a).get();
+
+        assertFailsWith(HierarchyConflictException.class, engine.deleteResource(2L, a));
+        assertConflict(engine.deleteResource(3L, b), 3L, a);
+        assertConflict(engine.deleteUnlockedResource(3L), 3L, a);
+        assertEquals(List.of(1L, 2L, 3L, 4L), resourceIds());
+
+        long version2 = hierarchyVersion(2L);
+        engine.deleteResource(3L, a).get();
+        assertEquals(List.of(1L, 2L, 4L), resourceIds());
+        assertEquals(List.of("1->2"), edges());
+        assertEquals(version2 + 1, hierarchyVersion(2L));
+        assertEquals(List.of(), engine.getResource(2L).get().descendantIds());
+
+        // A stale owner can't delete a resource released since
+        engine.unlockAll(a).get();
+        ExecutionException stale = assertFailsWith(NotLockedException.class, engine.deleteResource(2L, a));
+        assertEquals(2L, ((NotLockedException) stale.getCause()).resourceId());
+        long version1 = hierarchyVersion(1L);
+        engine.deleteUnlockedResource(2L).get();
+        assertEquals(version1 + 1, hierarchyVersion(1L));
+        assertEquals(List.of(1L, 4L), resourceIds());
+        assertEquals(List.of(), edges());
+        assertFailsWith(NoSuchElementException.class, engine.deleteUnlockedResource(2L));
+    }
+
+    /** Rolling back undoes a creation or deletion, with its edges and its parents' versions. */
+    @Test
+    void rollbackUndoesCreationAndDeletion() throws Exception {
+        long version2 = hierarchyVersion(2L);
+        long version3 = hierarchyVersion(3L);
+        List<Function<SqlConnection, Future<?>>> changes = List.of(
+                c -> engine.createResource(c, 5L, List.of(3L)),
+                c -> engine.deleteUnlockedResource(c, 3L));
+        for (Function<SqlConnection, Future<?>> change : changes) {
+            SqlConnection conn = await(pool.getConnection());
+            try {
+                Transaction tx = await(conn.begin());
+                await(change.apply(conn));
+                await(tx.rollback());
+            } finally {
+                await(conn.close());
+            }
+            assertEquals(List.of(1L, 2L, 3L, 4L), resourceIds());
+            assertEquals(List.of("1->2", "2->3"), edges());
+            assertEquals(version2, hierarchyVersion(2L));
+            assertEquals(version3, hierarchyVersion(3L));
+        }
+    }
+
+    // ---- Concurrency ----
+
+    /**
+     * A child created after the caller's snapshot is still locked with its ancestor: Codex's reproduction, which
+     * left it unlocked while the subtree was read from the snapshot.
+     */
+    @Test
+    void aStaleSnapshotStillLocksTheWholeSubtree() throws Exception {
+        long lock = engine.createLock().get();
+        SqlConnection conn = await(pool.getConnection());
+        try {
+            await(conn.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute());
+            Transaction tx = await(conn.begin());
+            await(conn.query("SELECT COUNT(*) FROM " + RESOURCE).execute());
+
+            engine.createResource(5L, List.of(3L)).get();
+            // The snapshot doesn't have it
+            assertEquals(0L, await(conn.query("SELECT COUNT(*) FROM " + RESOURCE + " WHERE resource_id = 5")
+                    .execute()).iterator().next().getLong(0));
+
+            assertEquals(List.of(1L, 2L, 3L, 5L), ids(await(engine.lockResource(conn, 1L, lock))));
+            assertEquals(List.of(2L, 3L, 5L), await(engine.getResource(conn, 1L)).descendantIds());
+            await(tx.commit());
+        } finally {
+            await(conn.close());
+        }
+        assertEquals(Map.of(1L, lock, 2L, lock, 3L, lock, 5L, lock), locks());
+    }
+
+    /** A competing lock waits for the caller's uncommitted one, then sees the conflict once it commits. */
     @Test
     void aCompetingLockWaitsForTheCallersTransaction() throws Exception {
         long a = engine.createLock().get();
         long b = engine.createLock().get();
-        SqlConnection conn = await(pool.getConnection());
-        try {
-            Transaction tx = await(conn.begin());
-            await(engine.lockResource(conn, 2L, a));
-
-            CompletableFuture<List<FResource<Long>>> competing = engine.lockResource(1L, b);
-            awaitLockWait("FOR UPDATE");
-            assertFalse(competing.isDone(), "the competing lock should wait for the uncommitted one");
-
-            await(tx.commit());
-            assertConflict(competing, 2L, a);
-        } finally {
-            await(conn.close());
-        }
+        CompletableFuture<List<FResource<Long>>> competing =
+                competeWith(tx -> engine.lockResource(tx, 2L, a), () -> engine.lockResource(1L, b));
+        assertConflict(competing, 2L, a);
         assertEquals(Map.of(2L, a, 3L, a), locks());
+    }
+
+    /** Whichever of locking an ancestor and creating a child commits first, the child ends up locked. */
+    @Test
+    void creatingAChildRacesLockingItsAncestor() throws Exception {
+        long a = engine.createLock().get();
+        CompletableFuture<List<FResource<Long>>> locking =
+                competeWith(tx -> engine.createResource(tx, 5L, List.of(3L)), () -> engine.lockResource(1L, a));
+        assertEquals(List.of(1L, 2L, 3L, 5L), ids(locking.get(30, TimeUnit.SECONDS)));
+        assertEquals(Map.of(1L, a, 2L, a, 3L, a, 5L, a), locks());
+
+        engine.unlockAll(a).get();
+        CompletableFuture<FResource<Long>> creating =
+                competeWith(tx -> engine.lockResource(tx, 1L, a), () -> engine.createResource(6L, List.of(3L)));
+        assertEquals(a, lockOf(creating.get(30, TimeUnit.SECONDS)));
+        assertEquals(Map.of(1L, a, 2L, a, 3L, a, 5L, a, 6L, a), locks());
+    }
+
+    /** A parent's deletion sees a child created first; a child's creation sees its parent deleted first. */
+    @Test
+    void creatingAChildRacesDeletingItsParent() throws Exception {
+        CompletableFuture<Void> deleting = competeWith(
+                tx -> engine.createResource(tx, 5L, List.of(3L)), () -> engine.deleteUnlockedResource(3L));
+        assertFailsWith(HierarchyConflictException.class, deleting);
+        assertEquals(List.of(1L, 2L, 3L, 4L, 5L), resourceIds());
+
+        engine.deleteUnlockedResource(5L).get();
+        CompletableFuture<FResource<Long>> creating = competeWith(
+                tx -> engine.deleteUnlockedResource(tx, 3L), () -> engine.createResource(5L, List.of(3L)));
+        assertFailsWith(NoSuchElementException.class, creating);
+        assertEquals(List.of(1L, 2L, 4L), resourceIds());
+        assertEquals(List.of("1->2"), edges());
+    }
+
+    /** Whichever of unlocking and creating a child commits first, the child ends up unlocked. */
+    @Test
+    void creatingAChildRacesUnlockingItsParent() throws Exception {
+        long a = engine.createLock().get();
+        engine.lockResource(1L, a).get();
+        CompletableFuture<List<FResource<Long>>> unlocking =
+                competeWith(tx -> engine.createResource(tx, 5L, List.of(3L)), () -> engine.unlockAll(a));
+        assertEquals(List.of(1L, 2L, 3L, 5L), ids(unlocking.get(30, TimeUnit.SECONDS)));
+        assertEquals(Map.of(), locks());
+
+        engine.lockResource(1L, a).get();
+        CompletableFuture<FResource<Long>> creating =
+                competeWith(tx -> engine.unlockAll(tx, a), () -> engine.createResource(6L, List.of(3L)));
+        assertNull(lockOf(creating.get(30, TimeUnit.SECONDS)));
+        assertEquals(Map.of(), locks());
+    }
+
+    // ---- Galera ----
+
+    /**
+     * On two Galera members: row locks don't reach the other member, so neither side waits, and both reach commit.
+     * Creating a child and locking its ancestor both write the parent row, so the second to commit is rolled back
+     * with error 1213, in both orders. Retried, it sees the first's commit.
+     */
+    @Test
+    void onGaleraCreatingAChildConflictsWithLockingItsAncestor() throws Exception {
+        String host2 = System.getenv("FLOCKER_GALERA_HOST_2");
+        assumeTrue(host2 != null, "FLOCKER_GALERA_HOST_2 not set");
+        MySQLConnectOptions first = options;
+        if (first == null) {
+            throw new IllegalStateException("not set up");
+        }
+        causalReadFailures.clear();
+        Pool member1 = causalPool(first);
+        Pool member2 = causalPool(new MySQLConnectOptions(first)
+                .setHost(host2)
+                .setPort(Integer.parseInt(env("FLOCKER_GALERA_PORT_2", String.valueOf(first.getPort())))));
+        try {
+            MySqlFLockerEngine on1 = new MySqlFLockerEngine(member1, TABLES);
+            MySqlFLockerEngine on2 = new MySqlFLockerEngine(member2, TABLES);
+            long a = on1.createLock().get();
+
+            // The lock is open on member 1 while member 2 creates the child and commits
+            SqlConnection conn = await(member1.getConnection());
+            try {
+                Transaction tx = await(conn.begin());
+                assertEquals(List.of(1L, 2L, 3L), ids(await(on1.lockResource(conn, 1L, a))));
+                assertNull(lockOf(on2.createResource(5L, List.of(3L)).get()));
+                assertGaleraConflict(assertThrows(ExecutionException.class, () -> await(tx.commit())));
+            } finally {
+                await(conn.close());
+            }
+            assertEquals(List.of(1L, 2L, 3L, 5L), ids(on1.lockResource(1L, a).get()));
+            assertSameOnBoth(member1, member2);
+
+            // The creation is open on member 2 while member 1 unlocks, locks again and commits
+            on1.unlockAll(a).get();
+            conn = await(member2.getConnection());
+            try {
+                Transaction tx = await(conn.begin());
+                assertNull(lockOf(await(on2.createResource(conn, 6L, List.of(3L)))));
+                assertEquals(List.of(1L, 2L, 3L, 5L), ids(on1.lockResource(1L, a).get()));
+                assertGaleraConflict(assertThrows(ExecutionException.class, () -> await(tx.commit())));
+            } finally {
+                await(conn.close());
+            }
+            assertEquals(a, lockOf(on2.createResource(6L, List.of(3L)).get()));
+            assertSameOnBoth(member1, member2);
+            assertEquals(Map.of(1L, a, 2L, a, 3L, a, 5L, a, 6L, a), locks(member2));
+            assertCausalReads();
+        } finally {
+            await(member1.close());
+            await(member2.close());
+        }
+    }
+
+    /** Failures to enable causal reads on a {@link #causalPool} connection; see {@link #assertCausalReads()}. */
+    private static final List<Throwable> causalReadFailures = new CopyOnWriteArrayList<>();
+
+    /** A pool on one Galera member whose reads wait for the writes committed on the others. */
+    private static Pool causalPool(MySQLConnectOptions member) {
+        Vertx v = vertx;
+        if (v == null) {
+            throw new IllegalStateException("not set up");
+        }
+        return MySQLBuilder.pool()
+                .with(new PoolOptions().setMaxSize(4))
+                .withConnectHandler(connection -> connection.query("SET SESSION wsrep_sync_wait = 1").execute()
+                        .onComplete(ar -> {
+                            if (ar.failed()) {
+                                causalReadFailures.add(ar.cause());
+                            }
+                            // Hands the connection to the pool
+                            connection.close();
+                        }))
+                .connectingTo(member)
+                .using(v)
+                .build();
+    }
+
+    private static void assertCausalReads() {
+        if (!causalReadFailures.isEmpty()) {
+            fail("causal reads couldn't be enabled: " + causalReadFailures);
+        }
+    }
+
+    private static void assertSameOnBoth(Pool member1, Pool member2) throws Exception {
+        assertEquals(locks(member1), locks(member2));
+        assertEquals(edges(member1), edges(member2));
+    }
+
+    /** Error 1213: how Galera reports both a certification failure and a brute-force abort. */
+    private static void assertGaleraConflict(Throwable error) {
+        Throwable cause = error;
+        while ((cause instanceof ExecutionException || cause instanceof CompletionException)
+                && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        Throwable c = cause;
+        assertTrue(c instanceof MySQLException
+                        && ((MySQLException) c).getErrorCode() == MySqlFLockerEngine.ER_LOCK_DEADLOCK,
+                () -> "not a Galera conflict: " + c);
     }
 
     // ---- helpers ----
 
     /**
-     * Waits until a transaction is blocked on a row lock, running a statement that contains {@code statement}: so
-     * it has actually reached the lock. Reads {@code information_schema.INNODB_TRX}, which needs the PROCESS
-     * privilege.
+     * Runs {@code holder} in a transaction, then starts {@code competitor}, waits until it's blocked on a row lock,
+     * and commits the holder.
+     *
+     * @return the competitor, which now proceeds
      */
-    private static void awaitLockWait(String statement) throws Exception {
+    private static <T> CompletableFuture<T> competeWith(
+            Function<SqlConnection, Future<?>> holder, Supplier<CompletableFuture<T>> competitor) throws Exception {
+        SqlConnection conn = await(pool.getConnection());
+        try {
+            Transaction tx = await(conn.begin());
+            await(holder.apply(conn));
+            CompletableFuture<T> competing = competitor.get();
+            awaitLockWait();
+            assertFalse(competing.isDone(), "the competitor should wait for the holder");
+            await(tx.commit());
+            return competing;
+        } finally {
+            await(conn.close());
+        }
+    }
+
+    /**
+     * Waits until a transaction is blocked on a row lock: so it has actually reached the lock. Reads
+     * {@code information_schema.INNODB_TRX}, which needs the PROCESS privilege.
+     */
+    private static void awaitLockWait() throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (System.nanoTime() < deadline) {
-            for (Row row : await(pool.query(
-                    "SELECT trx_query FROM information_schema.INNODB_TRX WHERE trx_state = 'LOCK WAIT'").execute())) {
-                String query = row.getString(0);
-                if (query != null && query.contains(statement)) {
-                    return;
-                }
+            if (await(pool.query("SELECT COUNT(*) FROM information_schema.INNODB_TRX WHERE trx_state = 'LOCK WAIT'")
+                    .execute()).iterator().next().getLong(0) > 0) {
+                return;
             }
             // MariaDB can keep returning stale INNODB_TRX rows when polled too often
             Thread.sleep(200);
         }
-        throw new AssertionError("no transaction waited on a lock running " + statement);
+        throw new AssertionError("no transaction waited on a lock");
     }
 
     private static void assertConflict(CompletableFuture<?> future, long resourceId, long heldBy) {
@@ -323,49 +681,54 @@ public class MySqlFLockerEngineIT {
 
     /** Locked resources, by id, with the lock holding each. */
     private static Map<Long, Long> locks() throws Exception {
+        return locks(pool);
+    }
+
+    private static Map<Long, Long> locks(Pool on) throws Exception {
         Map<Long, Long> locks = new TreeMap<>();
-        for (Row row : await(pool.query(
-                "SELECT resource_id, lock_id FROM resource WHERE lock_id IS NOT NULL").execute())) {
+        for (Row row : await(on.query(
+                "SELECT resource_id, lock_id FROM " + RESOURCE + " WHERE lock_id IS NOT NULL").execute())) {
             locks.put(row.getLong(0), row.getLong(1));
         }
         return locks;
     }
 
+    private static List<Long> resourceIds() throws Exception {
+        List<Long> ids = new ArrayList<>();
+        for (Row row : await(pool.query("SELECT resource_id FROM " + RESOURCE + " ORDER BY resource_id").execute())) {
+            ids.add(row.getLong(0));
+        }
+        return ids;
+    }
+
+    private static List<String> edges() throws Exception {
+        return edges(pool);
+    }
+
+    private static List<String> edges(Pool on) throws Exception {
+        List<String> edges = new ArrayList<>();
+        for (Row row : await(on.query("SELECT parent_resource_id, child_resource_id FROM " + PARENTHOOD
+                + " ORDER BY parent_resource_id, child_resource_id").execute())) {
+            edges.add(row.getLong(0) + "->" + row.getLong(1));
+        }
+        return edges;
+    }
+
+    private static long hierarchyVersion(long resourceId) throws Exception {
+        return await(pool.preparedQuery("SELECT hierarchy_version FROM " + RESOURCE + " WHERE resource_id = ?")
+                .execute(Tuple.of(resourceId))).iterator().next().getLong(0);
+    }
+
     private static List<Long> lockIds() throws Exception {
         List<Long> ids = new ArrayList<>();
-        for (Row row : await(pool.query("SELECT lock_id FROM `lock` ORDER BY lock_id").execute())) {
+        for (Row row : await(pool.query("SELECT lock_id FROM " + LOCK + " ORDER BY lock_id").execute())) {
             ids.add(row.getLong(0));
         }
         return ids;
     }
 
     private static long count(String table) throws Exception {
-        for (Row row : await(pool.query("SELECT COUNT(*) FROM " + table).execute())) {
-            return row.getLong(0);
-        }
-        throw new AssertionError("no count");
-    }
-
-    /** The statements of {@code schema.sql}, without comments. */
-    private static List<String> schemaStatements() throws IOException {
-        try (InputStream in = MySqlFLockerEngine.class.getClassLoader().getResourceAsStream("schema.sql")) {
-            if (in == null) {
-                throw new IllegalStateException("schema.sql not found");
-            }
-            StringBuilder sql = new StringBuilder();
-            for (String line : new String(in.readAllBytes(), StandardCharsets.UTF_8).lines().toList()) {
-                if (!line.trim().startsWith("--")) {
-                    sql.append(line).append('\n');
-                }
-            }
-            List<String> statements = new ArrayList<>();
-            for (String statement : sql.toString().split(";", -1)) {
-                if (!statement.isBlank()) {
-                    statements.add(statement.trim());
-                }
-            }
-            return statements;
-        }
+        return await(pool.query("SELECT COUNT(*) FROM " + table).execute()).iterator().next().getLong(0);
     }
 
     private static void sql(String statement) throws Exception {
