@@ -10,11 +10,15 @@ CREATE TABLE IF NOT EXISTS `lock` (
 
 -- hierarchy_version is incremented whenever a child is added to or removed from the resource, so that on Galera a
 -- hierarchy change and a concurrent lock or unlock of the parent write the same row, and certification lets only
--- one of them commit.
+-- one of them commit. ownership_generation is incremented whenever lock_id is set or cleared: with lock_id, it
+-- identifies one period of ownership. fence_count is incremented by MySqlFLockerEngine.fence, in the owner's
+-- transactions, so that they write the row too.
 CREATE TABLE IF NOT EXISTS `resource` (
     resource_id       BIGINT NOT NULL,
     lock_id           BIGINT NULL,
     hierarchy_version BIGINT NOT NULL DEFAULT 0,
+    ownership_generation BIGINT NOT NULL DEFAULT 0,
+    fence_count       BIGINT NOT NULL DEFAULT 0,
     PRIMARY KEY (resource_id),
     KEY idx_resource_lock (lock_id),
     FOREIGN KEY (lock_id) REFERENCES `lock` (lock_id)

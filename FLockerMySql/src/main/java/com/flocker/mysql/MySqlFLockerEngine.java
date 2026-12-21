@@ -37,8 +37,8 @@ import javax.annotation.Nullable;
  *
  * <p>Resources form a DAG: a resource may have several parents. Edges are set only when a resource is created, by
  * {@link #createResource(SqlConnection, long, List)}, to parents that already exist, and removed only when it's
- * deleted, by {@link #deleteResource(SqlConnection, long, long)}, which only deletes leaves. So there are no cycles,
- * and a parent is never deleted from under its children.
+ * deleted, by {@link #deleteResource(SqlConnection, long, long, long)} and the like, which only delete leaves. So
+ * there are no cycles, and a parent is never deleted from under its children.
  *
  * <p><b>Every descendant of a locked resource holds the same lock.</b> Each operation keeps this so:
  * <ul>
@@ -51,6 +51,27 @@ import javax.annotation.Nullable;
  * </ul>
  * A resource can still be locked on its own, while its ancestors are unlocked.
  *
+ * <h2>Ownership and fencing</h2>
+ *
+ * <p>Each resource has an {@linkplain MySqlFResource#ownershipGeneration() ownership generation}, incremented
+ * whenever it's locked or unlocked. A lock id and generation, as returned by {@code lockResource}, identify one
+ * period of ownership: once the resource is unlocked, even if the same lock takes it again, they no longer match.
+ * {@link #fence(SqlConnection, long, long, long)} checks them in the owner's transaction, and writes the resource's
+ * row, so that the owner's transaction commits only if its ownership still holds at commit, on Galera too;
+ * {@link #deleteResource(SqlConnection, long, long, long)} checks them before deleting. A resource created under a
+ * locked parent starts at generation 0. Don't reuse a deleted resource's id while a token for it may still be in
+ * use: its generation would start again from 0.
+ *
+ * <p>A token, and anything a fenced transaction did, is only real once its transaction commits:
+ * <ul>
+ *   <li>Don't publish a token before the acquisition that returned it commits.</li>
+ *   <li>Discard the tokens of an acquisition that rolled back: a later acquisition may return the same generation.
+ *   </li>
+ *   <li>Don't act on a fenced transaction's writes before it commits: on Galera, it may still fail at commit.</li>
+ *   <li>If a commit's outcome is unknown, e.g. the connection was lost, find out what was committed before acting
+ *       or retrying.</li>
+ * </ul>
+ *
  * <h2>Transactions</h2>
  *
  * <p>Every operation comes in two forms. The {@link FLockerEngine} methods each run in a transaction of their own,
@@ -61,7 +82,8 @@ import javax.annotation.Nullable;
  * {@link IllegalStateException}, as row locks would be released at once.
  *
  * <p>Refusals happen before anything is written, and leave the transaction as it was, so the caller may carry on: a
- * {@link LockConflictException}, {@link HierarchyConflictException} or {@link NotLockedException}, a
+ * {@link LockConflictException}, {@link HierarchyConflictException}, {@link NotLockedException} or
+ * {@link OwnershipLostException}, a
  * {@link NoSuchElementException} for a missing resource or lock, or an {@link IllegalStateException} for an
  * existing one. Any other failure may follow writes: roll the transaction back.
  *
@@ -76,7 +98,8 @@ import javax.annotation.Nullable;
  *
  * <p>Row locks don't reach other Galera members, so there conflicts come from writes instead: every operation
  * writes the rows its decision rests on. Locking and unlocking write each resource they change; adding or removing a
- * child also increments its parents' {@code hierarchy_version}. Two such operations on the same rows from different
+ * child also increments its parents' {@code hierarchy_version}; a fence increments the resource's
+ * {@code fence_count}. Two such operations on the same rows from different
  * members can't both commit: certification rolls one back.
  *
  * <p>A deadlock, or on Galera a certification conflict, fails the transaction with MySQL error 1213
@@ -104,6 +127,7 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
     private final String selectParentEdges;
     private final String setLock;
     private final String clearLock;
+    private final String fence;
     private final String selectHeld;
     private final String insertResource;
     private final String insertEdge;
@@ -120,14 +144,18 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
         createLock = tables.render("INSERT INTO {lock} () VALUES ()");
         deleteLock = tables.render("DELETE FROM {lock} WHERE lock_id = ?");
         selectLock = tables.render("SELECT lock_id FROM {lock} WHERE lock_id = ? " + SHARED);
-        selectResources = tables.render(
-                "SELECT resource_id, lock_id FROM {resource} WHERE resource_id IN (%1$s) ORDER BY resource_id %2$s");
+        selectResources = tables.render("SELECT resource_id, lock_id, ownership_generation FROM {resource}"
+                + " WHERE resource_id IN (%1$s) ORDER BY resource_id %2$s");
         selectChildEdges = tables.render("SELECT parent_resource_id, child_resource_id FROM {parenthood}"
                 + " WHERE parent_resource_id IN (%s) ORDER BY parent_resource_id, child_resource_id " + SHARED);
         selectParentEdges = tables.render("SELECT parent_resource_id, child_resource_id FROM {parenthood}"
                 + " WHERE child_resource_id IN (%s) ORDER BY child_resource_id, parent_resource_id " + SHARED);
-        setLock = tables.render("UPDATE {resource} SET lock_id = ? WHERE resource_id IN (%s)");
-        clearLock = tables.render("UPDATE {resource} SET lock_id = NULL WHERE lock_id = ? AND resource_id IN (%s)");
+        setLock = tables.render("UPDATE {resource} SET lock_id = ?, ownership_generation = ownership_generation + 1"
+                + " WHERE resource_id IN (%s)");
+        clearLock = tables.render("UPDATE {resource} SET lock_id = NULL,"
+                + " ownership_generation = ownership_generation + 1 WHERE lock_id = ? AND resource_id IN (%s)");
+        fence = tables.render("UPDATE {resource} SET fence_count = fence_count + 1"
+                + " WHERE resource_id = ? AND lock_id = ? AND ownership_generation = ?");
         selectHeld = tables.render(
                 "SELECT resource_id FROM {resource} WHERE lock_id = ? ORDER BY resource_id " + FOR_UPDATE);
         insertResource = tables.render("INSERT INTO {resource} (resource_id, lock_id) VALUES (?, ?)");
@@ -142,27 +170,27 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
 
     @Override
     public CompletableFuture<FResource<Long>> getResource(Long resourceId) {
-        return inTransaction(tx -> getResource(tx, resourceId));
+        return inTransaction(tx -> getResource(tx, resourceId).map(resource -> resource));
     }
 
     @Override
     public CompletableFuture<List<FResource<Long>>> getResources(List<Long> resourceIds) {
-        return inTransaction(tx -> getResources(tx, resourceIds));
+        return inTransaction(tx -> getResources(tx, resourceIds).map(MySqlFLockerEngine::widen));
     }
 
     @Override
     public CompletableFuture<List<FResource<Long>>> lockResource(Long resourceId, Long lockId) {
-        return inTransaction(tx -> lockResource(tx, resourceId, lockId));
+        return inTransaction(tx -> lockResource(tx, resourceId, lockId).map(MySqlFLockerEngine::widen));
     }
 
     @Override
     public CompletableFuture<List<FResource<Long>>> unlockResource(Long resourceId, Long lockId) {
-        return inTransaction(tx -> unlockResource(tx, resourceId, lockId));
+        return inTransaction(tx -> unlockResource(tx, resourceId, lockId).map(MySqlFLockerEngine::widen));
     }
 
     @Override
     public CompletableFuture<List<FResource<Long>>> unlockAll(Long lockId) {
-        return inTransaction(tx -> unlockAll(tx, lockId));
+        return inTransaction(tx -> unlockAll(tx, lockId).map(MySqlFLockerEngine::widen));
     }
 
     @Override
@@ -176,8 +204,13 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
     }
 
     /** {@link #createResource(SqlConnection, long, List)}, in a transaction of its own. */
-    public CompletableFuture<FResource<Long>> createResource(long resourceId, List<Long> parentIds) {
+    public CompletableFuture<MySqlFResource> createResource(long resourceId, List<Long> parentIds) {
         return inTransaction(tx -> createResource(tx, resourceId, parentIds));
+    }
+
+    /** {@link #deleteResource(SqlConnection, long, long, long)}, in a transaction of its own. */
+    public CompletableFuture<Void> deleteResource(long resourceId, long lockId, long ownershipGeneration) {
+        return inTransaction(tx -> deleteResource(tx, resourceId, lockId, ownershipGeneration));
     }
 
     /** {@link #deleteResource(SqlConnection, long, long)}, in a transaction of its own. */
@@ -196,14 +229,14 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
      * Reads a resource, with its direct parents and all its descendants, in {@code tx}. Its rows stay share-locked
      * until {@code tx} ends.
      */
-    public Future<FResource<Long>> getResource(SqlConnection tx, long resourceId) {
+    public Future<MySqlFResource> getResource(SqlConnection tx, long resourceId) {
         return requireTransaction(tx)
                 .flatMap(ignored -> load(tx, List.of(resourceId)))
                 .map(resources -> resources.get(0));
     }
 
     /** Reads resources, in {@code tx}, in the order given. Their rows stay share-locked until {@code tx} ends. */
-    public Future<List<FResource<Long>>> getResources(SqlConnection tx, List<Long> resourceIds) {
+    public Future<List<MySqlFResource>> getResources(SqlConnection tx, List<Long> resourceIds) {
         return requireTransaction(tx).flatMap(ignored -> load(tx, resourceIds));
     }
 
@@ -214,7 +247,7 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
      *
      * @return the resource and its descendants, locked
      */
-    public Future<List<FResource<Long>>> lockResource(SqlConnection tx, long resourceId, long lockId) {
+    public Future<List<MySqlFResource>> lockResource(SqlConnection tx, long resourceId, long lockId) {
         return requireTransaction(tx)
                 .flatMap(ignored -> requireLock(tx, lockId))
                 .flatMap(ignored -> subtree(tx, List.of(resourceId), FOR_UPDATE))
@@ -237,7 +270,7 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
      *
      * @return the resource and its descendants
      */
-    public Future<List<FResource<Long>>> unlockResource(SqlConnection tx, long resourceId, long lockId) {
+    public Future<List<MySqlFResource>> unlockResource(SqlConnection tx, long resourceId, long lockId) {
         return requireTransaction(tx)
                 .flatMap(ignored -> subtree(tx, List.of(resourceId), FOR_UPDATE))
                 .flatMap(subtree -> {
@@ -261,7 +294,7 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
      *
      * @return the resources it held, now unlocked
      */
-    public Future<List<FResource<Long>>> unlockAll(SqlConnection tx, long lockId) {
+    public Future<List<MySqlFResource>> unlockAll(SqlConnection tx, long lockId) {
         return requireTransaction(tx)
                 .flatMap(ignored -> tx.preparedQuery(selectHeld).execute(Tuple.of(lockId)))
                 .flatMap(rows -> {
@@ -308,7 +341,7 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
      *
      * @return the new resource
      */
-    public Future<FResource<Long>> createResource(SqlConnection tx, long resourceId, List<Long> parentIds) {
+    public Future<MySqlFResource> createResource(SqlConnection tx, long resourceId, List<Long> parentIds) {
         List<Long> parents = new ArrayList<>(new TreeSet<>(parentIds));
         if (parents.contains(resourceId)) {
             return Future.failedFuture(new IllegalArgumentException(
@@ -348,13 +381,27 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
     }
 
     /**
-     * Deletes a resource held by {@code lockId}, with its edges to its parents, in {@code tx}. Fails, before writing
-     * anything, with a {@link HierarchyConflictException} if it has children, a {@link NotLockedException} if it's
-     * unlocked, e.g. released since, a {@link LockConflictException} if another lock holds it, or a
-     * {@link NoSuchElementException} if it doesn't exist. Use {@link #deleteUnlockedResource} for an unlocked one.
+     * Deletes a resource held by {@code lockId}, in the period of ownership {@code ownershipGeneration} identifies,
+     * with its edges to its parents, in {@code tx}: what an owner deletes. Fails, before writing anything, with an
+     * {@link OwnershipLostException} if the resource was unlocked since, even if the same lock took it again, or
+     * taken by another lock, a {@link HierarchyConflictException} if it has children, or a
+     * {@link NoSuchElementException} if it doesn't exist.
+     */
+    public Future<Void> deleteResource(SqlConnection tx, long resourceId, long lockId, long ownershipGeneration) {
+        return delete(tx, resourceId, lockId, ownershipGeneration);
+    }
+
+    /**
+     * Deletes a resource held by {@code lockId}, whatever its generation, with its edges to its parents, in
+     * {@code tx}: e.g. a cleanup deleting what a lock holds. An owner deleting what it owns should use
+     * {@link #deleteResource(SqlConnection, long, long, long)}, which also refuses a resource released and taken
+     * again by the same lock since. Fails, before writing anything, with a {@link HierarchyConflictException} if it
+     * has children, a {@link NotLockedException} if it's unlocked, a {@link LockConflictException} if another lock
+     * holds it, or a {@link NoSuchElementException} if it doesn't exist. Use {@link #deleteUnlockedResource} for an
+     * unlocked one.
      */
     public Future<Void> deleteResource(SqlConnection tx, long resourceId, long lockId) {
-        return delete(tx, resourceId, lockId);
+        return delete(tx, resourceId, lockId, null);
     }
 
     /**
@@ -363,23 +410,51 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
      * or a {@link NoSuchElementException} if it doesn't exist.
      */
     public Future<Void> deleteUnlockedResource(SqlConnection tx, long resourceId) {
-        return delete(tx, resourceId, null);
+        return delete(tx, resourceId, null, null);
     }
 
-    private Future<Void> delete(SqlConnection tx, long resourceId, @Nullable Long lockId) {
+    /**
+     * Fences the owner's transaction {@code tx}: checks that {@code lockId} still holds the resource, in the period
+     * of ownership {@code ownershipGeneration} identifies, as returned by {@code lockResource}, and increments the
+     * resource's {@code fence_count}. Fails, before writing anything, with an {@link OwnershipLostException} if it
+     * doesn't: the resource was unlocked since, or taken by another lock, or deleted.
+     *
+     * <p>The guarantee holds at commit: {@code tx} commits only if the ownership still holds. On one server, the
+     * fenced row stays locked until {@code tx} ends, so a release waits for it. On Galera, another member can release
+     * the resource while {@code tx} is open, as row locks don't reach it, but the release writes the same row, so
+     * whichever of the two commits second fails, with error 1213. So don't act on {@code tx}'s writes before it
+     * commits. A resource's descendants are fenced separately, with their own generations.
+     */
+    public Future<Void> fence(SqlConnection tx, long resourceId, long lockId, long ownershipGeneration) {
+        return requireTransaction(tx)
+                .flatMap(ignored -> tx.preparedQuery(fence).execute(Tuple.of(resourceId, lockId, ownershipGeneration)))
+                .flatMap(rows -> rows.rowCount() == 1
+                        ? Future.succeededFuture()
+                        : Future.failedFuture(new OwnershipLostException(resourceId, lockId, ownershipGeneration)));
+    }
+
+    /** With a {@code generation}, {@code lockId} must hold the resource in that period of ownership. */
+    private Future<Void> delete(
+            SqlConnection tx, long resourceId, @Nullable Long lockId, @Nullable Long generation) {
+        Map<Long, Long> generations = new HashMap<>();
         return requireTransaction(tx)
                 // Parents first, then the resource: top-down, like every other operation
                 .flatMap(ignored -> edges(tx, selectParentEdges, List.of(resourceId)))
                 .flatMap(parentEdges -> {
                     List<Long> parents = new ArrayList<>(new TreeSet<>(parentsOf(parentEdges, resourceId)));
                     return lockRows(tx, parents, FOR_UPDATE)
-                            .flatMap(ignored -> lockRows(tx, List.of(resourceId), FOR_UPDATE))
+                            .flatMap(ignored -> lockRows(tx, List.of(resourceId), FOR_UPDATE, generations))
                             .flatMap(rows -> {
                                 if (!rows.containsKey(resourceId)) {
                                     return Future.failedFuture(
                                             new NoSuchElementException("Resource not found: " + resourceId));
                                 }
                                 Long heldBy = rows.get(resourceId);
+                                if (lockId != null && generation != null && (!lockId.equals(heldBy)
+                                        || !generation.equals(generations.get(resourceId)))) {
+                                    return Future.failedFuture(
+                                            new OwnershipLostException(resourceId, lockId, generation));
+                                }
                                 if (lockId == null && heldBy != null) {
                                     return Future.failedFuture(new LockConflictException(resourceId, heldBy));
                                 }
@@ -405,6 +480,10 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
     }
 
     // ---- Implementation ----
+
+    private static List<FResource<Long>> widen(List<MySqlFResource> resources) {
+        return new ArrayList<>(resources);
+    }
 
     private <T> CompletableFuture<T> inTransaction(Function<SqlConnection, Future<T>> work) {
         return pool.withTransaction(work).toCompletionStage().toCompletableFuture();
@@ -479,7 +558,7 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
             return Future.succeededFuture(subtree);
         }
         List<Long> sorted = new ArrayList<>(new TreeSet<>(level));
-        return lockRows(tx, sorted, mode).flatMap(locks -> {
+        return lockRows(tx, sorted, mode, subtree.generationOf).flatMap(locks -> {
             for (long id : sorted) {
                 if (!locks.containsKey(id)) {
                     return Future.failedFuture(new NoSuchElementException("Resource not found: " + id));
@@ -505,18 +584,19 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
      * Reads resources, with their parents and descendants, by locking reads, so that resources written by the same
      * transaction, or committed after its snapshot, are read as they are now.
      */
-    private Future<List<FResource<Long>>> load(SqlConnection tx, List<Long> ids) {
+    private Future<List<MySqlFResource>> load(SqlConnection tx, List<Long> ids) {
         if (ids.isEmpty()) {
             return Future.succeededFuture(new ArrayList<>());
         }
         List<Long> distinct = new ArrayList<>(new LinkedHashSet<>(ids));
         return subtree(tx, distinct, SHARED).flatMap(subtree -> edges(tx, selectParentEdges, distinct)
                 .map(parentEdges -> {
-                    List<FResource<Long>> resources = new ArrayList<>();
+                    List<MySqlFResource> resources = new ArrayList<>();
                     for (long id : ids) {
                         Long lock = subtree.lockOf.get(id);
                         resources.add(new MySqlFResource(id, parentsOf(parentEdges, id),
-                                subtree.descendantsOf(id), lock == null ? null : new MySqlFLock(lock)));
+                                subtree.descendantsOf(id), lock == null ? null : new MySqlFLock(lock),
+                                subtree.generationOf.getOrDefault(id, 0L)));
                     }
                     return resources;
                 }));
@@ -528,6 +608,12 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
      * @return the lock holding each resource that exists, or null if it's unlocked
      */
     private Future<Map<Long, Long>> lockRows(SqlConnection tx, Collection<Long> ids, String mode) {
+        return lockRows(tx, ids, mode, new HashMap<>());
+    }
+
+    /** Also puts each resource's ownership generation into {@code generations}. */
+    private Future<Map<Long, Long>> lockRows(
+            SqlConnection tx, Collection<Long> ids, String mode, Map<Long, Long> generations) {
         if (ids.isEmpty()) {
             return Future.succeededFuture(new HashMap<>());
         }
@@ -537,6 +623,7 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
                     Map<Long, Long> locks = new HashMap<>();
                     for (Row row : rows) {
                         locks.put(row.getLong(0), row.getLong(1));
+                        generations.put(row.getLong(0), row.getLong(2));
                     }
                     return locks;
                 });
@@ -612,6 +699,7 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
         final Set<Long> visited = new HashSet<>();
         /** The lock holding each resource read, or null. */
         final Map<Long, Long> lockOf = new HashMap<>();
+        final Map<Long, Long> generationOf = new HashMap<>();
         final Map<Long, List<Long>> children = new HashMap<>();
 
         /** All descendants of {@code id}, level by level, each level in ascending order; each once. */

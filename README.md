@@ -13,6 +13,8 @@ erDiagram
         BIGINT resource_id PK
         BIGINT lock_id FK
         BIGINT hierarchy_version
+        BIGINT ownership_generation
+        BIGINT fence_count
     }
     parenthood {
         BIGINT parent_resource_id PK, FK
@@ -27,7 +29,8 @@ erDiagram
 Table names default to `lock`, `resource` and `parenthood`; `FLockerTables` configures them, e.g.
 `FLockerTables.withPrefix("flows_")`, and `FLockerTables.createStatements()` gives the `CREATE TABLE` statements,
 from [`flocker-schema.sql`](FLockerMySql/src/main/resources/com/flocker/mysql/flocker-schema.sql). Both
-`parenthood` columns reference `resource`, and `resource` also has a `hierarchy_version` column, described below.
+`parenthood` columns reference `resource`, and `resource` also has `hierarchy_version`, `ownership_generation` and
+`fence_count` columns, described below.
 
 # The hierarchy
 
@@ -35,9 +38,14 @@ Resources form a DAG: a resource may have several parents.
 
 - **Edges are set only when a resource is created.** `createResource(tx, id, parentIds)` creates a resource under
   parents that already exist; edges can't be added or moved afterwards. So there are no cycles.
-- **Only leaves are deleted.** `deleteResource(tx, id, lockId)` deletes a resource held by exactly that lock, and
-  `deleteUnlockedResource(tx, id)` an unlocked one; both refuse a resource that still has children. So a parent is
-  never deleted from under its children, and a stale owner can't delete a resource released since.
+- **Only leaves are deleted.** All the delete methods refuse a resource that still has children, so a parent is
+  never deleted from under its children:
+  - `deleteResource(tx, id, lockId, ownershipGeneration)` deletes a resource its owner holds: in that period of
+    ownership (see [Ownership and fencing](#ownership-and-fencing)). A stale owner can't delete a resource released
+    since, even if the same lock took it again.
+  - `deleteResource(tx, id, lockId)` deletes a resource held by that lock, whatever its generation: e.g. a cleanup
+    of what a lock holds.
+  - `deleteUnlockedResource(tx, id)` deletes an unlocked resource.
 - **Every descendant of a locked resource holds the same lock:**
   - `lockResource` locks a resource with all its descendants, and only if none of them is locked.
   - A new resource takes its parents' lock: the one lock among them, or none if all are unlocked. Parents held by
@@ -53,6 +61,40 @@ Resources form a DAG: a resource may have several parents.
     parent of a shared descendant: unlock from the topmost locked resource, or use `unlockAll`.
 
   A resource can still be locked on its own, while its ancestors are unlocked.
+
+# Ownership and fencing
+
+Each resource has an ownership generation, incremented whenever it's locked or unlocked. A lock id and generation,
+as `lockResource` returns them in its `MySqlFResource`s, identify one period of ownership: once the resource is
+unlocked, even if the same lock takes it again, they no longer match.
+
+The owner fences each transaction that writes on the strength of owning the resource, e.g. saving a Flow:
+
+```java
+pool.withTransaction(tx -> engine.fence(tx, resourceId, lockId, ownershipGeneration)
+        .flatMap(ignored -> tx.preparedQuery("UPDATE my_table ...").execute()));
+```
+
+- `fence` fails with an `OwnershipLostException`, before writing anything, if the resource was unlocked since, or
+  taken by another lock, or deleted.
+- Otherwise it increments the resource's `fence_count`, so the transaction writes the resource's row. The
+  guarantee holds at commit: the transaction commits only if the ownership still holds. On one server, the fenced
+  row stays locked until the transaction ends, so a release waits for it. On Galera, another member can release the
+  resource while the transaction is open, as row locks don't reach it, but the release writes the same row, so
+  whichever of the two commits second fails, with error 1213.
+- `deleteResource(tx, id, lockId, ownershipGeneration)` checks the same, for an owner deleting what it owns.
+- A resource's descendants are fenced separately, with their own generations. A resource created under a locked
+  parent starts at generation 0, in the parent's lock.
+- Don't reuse a deleted resource's id while a token for it may still be in use: its generation would start again
+  from 0.
+
+A token, and anything a fenced transaction did, is only real once its transaction commits:
+
+- Don't publish a token before the acquisition that returned it commits.
+- Discard the tokens of an acquisition that rolled back: a later acquisition may return the same generation.
+- Don't act on a fenced transaction's writes before it commits: on Galera, it may still fail at commit.
+- If a commit's outcome is unknown, e.g. the connection was lost, find out what was committed before acting or
+  retrying.
 
 # Concurrency
 
@@ -74,6 +116,9 @@ decision rests on:
   its root. If they only wrote the root, Galera would stop catching conflicts on descendants.
 - `createResource` and the delete methods increment the parents' `hierarchy_version`, so that a hierarchy change
   conflicts with a concurrent lock or unlock of the parents, and with another change under the same parent.
+- `fence` increments the resource's `fence_count`, so that the owner's transaction conflicts with a concurrent
+  unlock or transfer. An `UPDATE` that changes nothing wouldn't do: InnoDB leaves an unchanged row out of the write
+  set.
 
 The loser gets error 1213 (`ER_LOCK_DEADLOCK`), not a `LockConflictException`, and its transaction is rolled back.
 A retry re-reads and sees the winner's commit. Replication lag only makes the loser waste work: it may pass its
@@ -97,9 +142,9 @@ pool.withTransaction(tx -> engine.createLock(tx)
 
 - The overloads never begin, commit or roll back, and don't retry.
 - Refusals happen before anything is written, and leave the transaction as it was, so the caller may carry on:
-  `LockConflictException`, `HierarchyConflictException`, `NotLockedException`, a `NoSuchElementException` for a
-  missing resource or lock, and an `IllegalStateException` for creating an existing resource. Any other failure may
-  follow writes: roll the transaction back.
+  `LockConflictException`, `HierarchyConflictException`, `NotLockedException`, `OwnershipLostException`, a
+  `NoSuchElementException` for a missing resource or lock, and an `IllegalStateException` for creating an existing
+  resource. Any other failure may follow writes: roll the transaction back.
 - The connection must be in a transaction begun through Vert.x (`SqlConnection.begin()` or
   `Pool.withTransaction`); otherwise the overload fails with an `IllegalStateException`, since row locks would be
   released at once. A transaction begun with a plain `START TRANSACTION` statement isn't recognised.

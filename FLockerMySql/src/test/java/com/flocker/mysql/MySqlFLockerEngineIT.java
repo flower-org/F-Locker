@@ -193,7 +193,7 @@ public class MySqlFLockerEngineIT {
         long b = engine.createLock().get();
 
         List<Long> locked = await(pool.withTransaction(tx -> engine.lockResource(tx, 1L, b)
-                .<List<FResource<Long>>>transform(ar -> {
+                .<List<MySqlFResource>>transform(ar -> {
                     assertTrue(ar.failed());
                     LockConflictException conflict = assertInstanceOf(LockConflictException.class, ar.cause());
                     assertEquals(3L, conflict.resourceId());
@@ -237,7 +237,9 @@ public class MySqlFLockerEngineIT {
                     c -> engine.deleteLock(c, lock),
                     c -> engine.createResource(c, 5L, List.of(3L)),
                     c -> engine.deleteResource(c, 3L, lock),
-                    c -> engine.deleteUnlockedResource(c, 3L));
+                    c -> engine.deleteResource(c, 3L, lock, 0L),
+                    c -> engine.deleteUnlockedResource(c, 3L),
+                    c -> engine.fence(c, 1L, lock, 0L));
             for (Function<SqlConnection, Future<?>> call : calls) {
                 assertFailsWith(
                         IllegalStateException.class, call.apply(conn).toCompletionStage().toCompletableFuture());
@@ -409,6 +411,129 @@ public class MySqlFLockerEngineIT {
         }
     }
 
+    // ---- Ownership and fencing ----
+
+    /** Each lock or unlock starts a new period of ownership; a new resource starts at 0, in its parent's lock. */
+    @Test
+    void theOwnershipGenerationCountsLocksAndUnlocks() throws Exception {
+        long a = engine.createLock().get();
+        assertEquals(Map.of(1L, 0L, 2L, 0L, 3L, 0L, 4L, 0L), generations());
+        engine.lockResource(2L, a).get();
+        assertEquals(Map.of(1L, 0L, 2L, 1L, 3L, 1L, 4L, 0L), generations());
+        assertEquals(1L, await(pool.withTransaction(tx -> engine.getResource(tx, 3L))).ownershipGeneration());
+
+        MySqlFResource child = engine.createResource(5L, List.of(3L)).get();
+        assertEquals(a, lockOf(child));
+        assertEquals(0L, child.ownershipGeneration());
+
+        engine.unlockResource(2L, a).get();
+        engine.lockResource(1L, a).get();
+        assertEquals(Map.of(1L, 1L, 2L, 3L, 3L, 3L, 4L, 0L, 5L, 2L), generations());
+        List<Long> released = new ArrayList<>();
+        for (MySqlFResource resource : await(pool.withTransaction(tx -> engine.unlockAll(tx, a)))) {
+            released.add(resource.ownershipGeneration());
+        }
+        assertEquals(List.of(2L, 4L, 4L, 3L), released);
+    }
+
+    /**
+     * A fence holds only for the lock and generation of the current period of ownership. A failed fence writes
+     * nothing, and the caller may carry on.
+     */
+    @Test
+    void aFenceHoldsOnlyForTheCurrentOwnership() throws Exception {
+        long a = engine.createLock().get();
+        long b = engine.createLock().get();
+        long generation = generationOf(engine.lockResource(1L, a).get(), 1L);
+
+        fenceAndMark(1L, a, generation, 1);
+        assertEquals(1L, fenceCount(1L));
+        assertEquals(1L, count(MARKER));
+
+        assertOwnershipLost(1L, b, generation);
+        assertOwnershipLost(1L, a, generation - 1);
+        assertOwnershipLost(1L, a, generation + 1);
+        assertOwnershipLost(99L, a, generation);
+        assertEquals(1L, fenceCount(1L));
+        // The caller carried on and committed after each
+        assertEquals(5L, count(MARKER));
+
+        // Released, then taken again by the same lock: the old period's token no longer holds
+        engine.unlockAll(a).get();
+        assertOwnershipLost(1L, a, generation);
+        long next = generationOf(engine.lockResource(1L, a).get(), 1L);
+        assertEquals(generation + 2, next);
+        assertOwnershipLost(1L, a, generation);
+        fenceAndMark(1L, a, next, 10);
+        assertEquals(2L, fenceCount(1L));
+
+        // Descendants are fenced with their own generations
+        fenceAndMark(3L, a, generationOf(engine.getResources(List.of(3L)).get(), 3L), 11);
+        assertEquals(1L, fenceCount(3L));
+    }
+
+    /**
+     * An owner's delete holds only for its period of ownership: Codex's reproduction, where the lock-only delete let
+     * a stale owner delete a resource its lock had released and taken again.
+     */
+    @Test
+    void anOwnersDeleteHoldsOnlyForItsOwnership() throws Exception {
+        long a = engine.createLock().get();
+        long b = engine.createLock().get();
+        long stale = generationOf(engine.lockResource(4L, a).get(), 4L);
+        engine.unlockAll(a).get();
+        assertFailsWith(OwnershipLostException.class, engine.deleteResource(4L, a, stale));
+        long current = generationOf(engine.lockResource(4L, a).get(), 4L);
+        assertEquals(stale + 2, current);
+
+        ExecutionException lost = assertFailsWith(OwnershipLostException.class, engine.deleteResource(4L, a, stale));
+        assertEquals(stale, ((OwnershipLostException) lost.getCause()).ownershipGeneration());
+        assertFailsWith(OwnershipLostException.class, engine.deleteResource(4L, b, current));
+        assertFailsWith(NoSuchElementException.class, engine.deleteResource(99L, a, current));
+        assertEquals(List.of(1L, 2L, 3L, 4L), resourceIds());
+
+        // Refused before writing: the caller carries on
+        await(pool.withTransaction(tx -> engine.deleteResource(tx, 4L, a, stale)
+                .<Void>transform(ar -> {
+                    assertInstanceOf(OwnershipLostException.class, ar.cause());
+                    return tx.query("INSERT INTO " + MARKER + " VALUES (1)").execute().mapEmpty();
+                })));
+        assertEquals(1L, count(MARKER));
+
+        // The lock-only delete, for cleanups, doesn't tell the periods apart
+        engine.lockResource(1L, a).get();
+        assertFailsWith(HierarchyConflictException.class,
+                engine.deleteResource(2L, a, generationOf(engine.getResources(List.of(2L)).get(), 2L)));
+        engine.deleteResource(4L, a, current).get();
+        engine.deleteResource(3L, a).get();
+        assertEquals(List.of(1L, 2L), resourceIds());
+    }
+
+    /** A release waits for a fenced transaction to end; a fence after a release fails. */
+    @Test
+    void aFenceRacesARelease() throws Exception {
+        long a = engine.createLock().get();
+        long generation = generationOf(engine.lockResource(1L, a).get(), 1L);
+
+        CompletableFuture<List<FResource<Long>>> releasing = competeWith(
+                tx -> engine.fence(tx, 1L, a, generation)
+                        .flatMap(ignored -> tx.query("INSERT INTO " + MARKER + " VALUES (1)").execute()),
+                () -> engine.unlockAll(a));
+        assertEquals(List.of(1L, 2L, 3L), ids(releasing.get(30, TimeUnit.SECONDS)));
+        assertEquals(1L, count(MARKER));
+        assertEquals(Map.of(), locks());
+
+        long next = generationOf(engine.lockResource(1L, a).get(), 1L);
+        CompletableFuture<Void> fencing = competeWith(
+                tx -> engine.unlockAll(tx, a),
+                () -> pool.<Void>withTransaction(tx -> engine.fence(tx, 1L, a, next)
+                                .flatMap(ignored -> tx.query("INSERT INTO " + MARKER + " VALUES (2)").execute())
+                                .<Void>mapEmpty())
+                        .toCompletionStage().toCompletableFuture());
+        assertFailsWith(OwnershipLostException.class, fencing);
+        assertEquals(1L, count(MARKER));
+    }
+
     // ---- Concurrency ----
 
     /**
@@ -459,7 +584,7 @@ public class MySqlFLockerEngineIT {
         assertEquals(Map.of(1L, a, 2L, a, 3L, a, 5L, a), locks());
 
         engine.unlockAll(a).get();
-        CompletableFuture<FResource<Long>> creating =
+        CompletableFuture<MySqlFResource> creating =
                 competeWith(tx -> engine.lockResource(tx, 1L, a), () -> engine.createResource(6L, List.of(3L)));
         assertEquals(a, lockOf(creating.get(30, TimeUnit.SECONDS)));
         assertEquals(Map.of(1L, a, 2L, a, 3L, a, 5L, a, 6L, a), locks());
@@ -474,7 +599,7 @@ public class MySqlFLockerEngineIT {
         assertEquals(List.of(1L, 2L, 3L, 4L, 5L), resourceIds());
 
         engine.deleteUnlockedResource(5L).get();
-        CompletableFuture<FResource<Long>> creating = competeWith(
+        CompletableFuture<MySqlFResource> creating = competeWith(
                 tx -> engine.deleteUnlockedResource(tx, 3L), () -> engine.createResource(5L, List.of(3L)));
         assertFailsWith(NoSuchElementException.class, creating);
         assertEquals(List.of(1L, 2L, 4L), resourceIds());
@@ -492,7 +617,7 @@ public class MySqlFLockerEngineIT {
         assertEquals(Map.of(), locks());
 
         engine.lockResource(1L, a).get();
-        CompletableFuture<FResource<Long>> creating =
+        CompletableFuture<MySqlFResource> creating =
                 competeWith(tx -> engine.unlockAll(tx, a), () -> engine.createResource(6L, List.of(3L)));
         assertNull(lockOf(creating.get(30, TimeUnit.SECONDS)));
         assertEquals(Map.of(), locks());
@@ -509,15 +634,9 @@ public class MySqlFLockerEngineIT {
     void onGaleraCreatingAChildConflictsWithLockingItsAncestor() throws Exception {
         String host2 = System.getenv("FLOCKER_GALERA_HOST_2");
         assumeTrue(host2 != null, "FLOCKER_GALERA_HOST_2 not set");
-        MySQLConnectOptions first = options;
-        if (first == null) {
-            throw new IllegalStateException("not set up");
-        }
-        causalReadFailures.clear();
-        Pool member1 = causalPool(first);
-        Pool member2 = causalPool(new MySQLConnectOptions(first)
-                .setHost(host2)
-                .setPort(Integer.parseInt(env("FLOCKER_GALERA_PORT_2", String.valueOf(first.getPort())))));
+        Pool[] members = galeraMembers(host2);
+        Pool member1 = members[0];
+        Pool member2 = members[1];
         try {
             MySqlFLockerEngine on1 = new MySqlFLockerEngine(member1, TABLES);
             MySqlFLockerEngine on2 = new MySqlFLockerEngine(member2, TABLES);
@@ -555,6 +674,75 @@ public class MySqlFLockerEngineIT {
             await(member1.close());
             await(member2.close());
         }
+    }
+
+    /**
+     * On two Galera members: a fenced transaction and a release, each on its own member, both reach commit, as row
+     * locks don't reach the other member. Both write the resource's row, so the second to commit is rolled back with
+     * error 1213, in both orders: a stale owner's writes never commit after its resource is released.
+     */
+    @Test
+    void onGaleraAFenceConflictsWithARelease() throws Exception {
+        String host2 = System.getenv("FLOCKER_GALERA_HOST_2");
+        assumeTrue(host2 != null, "FLOCKER_GALERA_HOST_2 not set");
+        Pool[] members = galeraMembers(host2);
+        Pool member1 = members[0];
+        Pool member2 = members[1];
+        try {
+            MySqlFLockerEngine on1 = new MySqlFLockerEngine(member1, TABLES);
+            MySqlFLockerEngine on2 = new MySqlFLockerEngine(member2, TABLES);
+            long a = on1.createLock().get();
+            long generation = generationOf(on1.lockResource(1L, a).get(), 1L);
+
+            // The owner's fenced transaction is open on member 1 while member 2 releases the resource
+            SqlConnection conn = await(member1.getConnection());
+            try {
+                Transaction tx = await(conn.begin());
+                await(on1.fence(conn, 1L, a, generation));
+                await(conn.query("INSERT INTO " + MARKER + " VALUES (1)").execute());
+                assertEquals(List.of(1L, 2L, 3L), ids(on2.unlockAll(a).get()));
+                assertGaleraConflict(assertThrows(ExecutionException.class, () -> await(tx.commit())));
+            } finally {
+                await(conn.close());
+            }
+            assertEquals(0L, count(member1, MARKER));
+            assertEquals(Map.of(), locks(member1));
+
+            // The release is open on member 2 while the owner fences and commits on member 1
+            long next = generationOf(on1.lockResource(1L, a).get(), 1L);
+            conn = await(member2.getConnection());
+            try {
+                Transaction tx = await(conn.begin());
+                assertEquals(List.of(1L, 2L, 3L), ids(await(on2.unlockAll(conn, a))));
+                await(member1.withTransaction(owner -> on1.fence(owner, 1L, a, next)
+                        .flatMap(ignored -> owner.query("INSERT INTO " + MARKER + " VALUES (2)").execute())));
+                assertGaleraConflict(assertThrows(ExecutionException.class, () -> await(tx.commit())));
+            } finally {
+                await(conn.close());
+            }
+            assertEquals(1L, count(member2, MARKER));
+            assertEquals(Map.of(1L, a, 2L, a, 3L, a), locks(member2));
+            assertSameOnBoth(member1, member2);
+            assertCausalReads();
+        } finally {
+            await(member1.close());
+            await(member2.close());
+        }
+    }
+
+    /** Pools on the two Galera members, with causal reads. */
+    private static Pool[] galeraMembers(String host2) {
+        MySQLConnectOptions first = options;
+        if (first == null) {
+            throw new IllegalStateException("not set up");
+        }
+        causalReadFailures.clear();
+        return new Pool[] {
+            causalPool(first),
+            causalPool(new MySQLConnectOptions(first)
+                    .setHost(host2)
+                    .setPort(Integer.parseInt(env("FLOCKER_GALERA_PORT_2", String.valueOf(first.getPort())))))
+        };
     }
 
     /** Failures to enable causal reads on a {@link #causalPool} connection; see {@link #assertCausalReads()}. */
@@ -665,7 +853,7 @@ public class MySqlFLockerEngineIT {
         throw new AssertionError("expected " + type.getSimpleName() + ", but it succeeded");
     }
 
-    private static List<Long> ids(List<FResource<Long>> resources) {
+    private static List<Long> ids(List<? extends FResource<Long>> resources) {
         List<Long> ids = new ArrayList<>();
         for (FResource<Long> resource : resources) {
             ids.add(resource.id());
@@ -714,6 +902,48 @@ public class MySqlFLockerEngineIT {
         return edges;
     }
 
+    private void fenceAndMark(long resourceId, long lockId, long generation, int mark) throws Exception {
+        await(pool.withTransaction(tx -> engine.fence(tx, resourceId, lockId, generation)
+                .flatMap(ignored -> tx.query("INSERT INTO " + MARKER + " VALUES (" + mark + ")").execute())));
+    }
+
+    /** The fence fails, and the caller carries on and commits. */
+    private static void assertOwnershipLost(long resourceId, long lockId, long generation) throws Exception {
+        long marks = count(MARKER);
+        await(pool.withTransaction(tx -> engine.fence(tx, resourceId, lockId, generation)
+                .<Void>transform(ar -> {
+                    OwnershipLostException lost = assertInstanceOf(OwnershipLostException.class, ar.cause());
+                    assertEquals(resourceId, lost.resourceId());
+                    assertEquals(generation, lost.ownershipGeneration());
+                    return tx.query("INSERT INTO " + MARKER + " VALUES (" + (1000 + marks) + ")").execute()
+                            .mapEmpty();
+                })));
+        assertEquals(marks + 1, count(MARKER));
+    }
+
+    private static long generationOf(List<? extends FResource<Long>> resources, long resourceId) {
+        for (FResource<Long> resource : resources) {
+            if (resource.id() == resourceId) {
+                return ((MySqlFResource) resource).ownershipGeneration();
+            }
+        }
+        throw new AssertionError("no resource " + resourceId + " in " + resources);
+    }
+
+    /** Every resource's ownership generation, by id. */
+    private static Map<Long, Long> generations() throws Exception {
+        Map<Long, Long> generations = new TreeMap<>();
+        for (Row row : await(pool.query("SELECT resource_id, ownership_generation FROM " + RESOURCE).execute())) {
+            generations.put(row.getLong(0), row.getLong(1));
+        }
+        return generations;
+    }
+
+    private static long fenceCount(long resourceId) throws Exception {
+        return await(pool.preparedQuery("SELECT fence_count FROM " + RESOURCE + " WHERE resource_id = ?")
+                .execute(Tuple.of(resourceId))).iterator().next().getLong(0);
+    }
+
     private static long hierarchyVersion(long resourceId) throws Exception {
         return await(pool.preparedQuery("SELECT hierarchy_version FROM " + RESOURCE + " WHERE resource_id = ?")
                 .execute(Tuple.of(resourceId))).iterator().next().getLong(0);
@@ -728,7 +958,11 @@ public class MySqlFLockerEngineIT {
     }
 
     private static long count(String table) throws Exception {
-        return await(pool.query("SELECT COUNT(*) FROM " + table).execute()).iterator().next().getLong(0);
+        return count(pool, table);
+    }
+
+    private static long count(Pool on, String table) throws Exception {
+        return await(on.query("SELECT COUNT(*) FROM " + table).execute()).iterator().next().getLong(0);
     }
 
     private static void sql(String statement) throws Exception {
