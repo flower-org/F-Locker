@@ -34,9 +34,9 @@ sourceSets {
 dependencies {
     implementation project(':FLockerCore')
 
-    implementation 'io.vertx:vertx-mysql-client:4.5.10'
-    implementation 'io.vertx:vertx-sql-client:4.5.10'
-    implementation 'io.vertx:vertx-core:4.5.10'
+    implementation 'io.vertx:vertx-mysql-client:4.5.38'
+    implementation 'io.vertx:vertx-sql-client:4.5.38'
+    implementation 'io.vertx:vertx-core:4.5.38'
 
     annotationProcessor "org.immutables:value:2.9.2"
     annotationProcessor "com.uber.nullaway:nullaway:0.7.9"

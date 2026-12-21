@@ -14,9 +14,12 @@ import io.vertx.sqlclient.Tuple;
 
 import javax.annotation.Nullable;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Function;
 
 /**
  * {@link FLockerEngine} implementation backed by MySQL through the asynchronous
@@ -35,6 +38,20 @@ import java.util.concurrent.CompletableFuture;
  * descendants (resolved recursively). The {@code lock} row must already exist (see
  * {@link #createLock()}); if the resource or any descendant is already locked, the
  * whole operation fails with a {@link LockConflictException} and no row is modified.
+ *
+ * <p>Every operation comes in two forms. The {@link FLockerEngine} methods each run in a transaction of their own,
+ * from the pool. The overloads taking a {@link SqlConnection} run in the caller's transaction instead, so that
+ * locking commits or rolls back together with the caller's own writes: they never begin, commit or roll back, and
+ * leave the transaction to the caller. {@code lockResource} checks the whole subtree before writing anything: its
+ * {@link LockConflictException}, and its {@link NoSuchElementException} for a missing resource, leave the
+ * transaction as it was, so the caller may carry on. Any other failure may follow writes: roll the transaction back.
+ *
+ * <p><b>The resource hierarchy must not change while it's being locked.</b> A subtree's descendants are read from
+ * {@code parenthood} without locking it: an edge committed by another transaction after the caller's snapshot was
+ * taken, e.g. under {@code REPEATABLE READ}, isn't seen, and the resource it adds is left unlocked. Change the
+ * hierarchy only while nothing locks the subtrees concerned. The connection must be in a
+ * transaction begun through Vert.x ({@link SqlConnection#begin()}, or {@link Pool#withTransaction}): otherwise
+ * the overload fails with an {@link IllegalStateException}, as {@code FOR UPDATE} locks would be released at once.
  */
 public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
 
@@ -77,74 +94,132 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
 
     @Override
     public CompletableFuture<FResource<Long>> getResource(Long resourceId) {
-        return pool.withConnection(conn -> loadEntity(conn, resourceId))
-                .toCompletionStage()
-                .toCompletableFuture();
+        return inTransaction(tx -> getResource(tx, resourceId));
     }
 
     @Override
     public CompletableFuture<List<FResource<Long>>> getResources(List<Long> resourceIds) {
-        return pool.withConnection(conn -> loadEntities(conn, resourceIds))
-                .toCompletionStage()
-                .toCompletableFuture();
+        return inTransaction(tx -> getResources(tx, resourceIds));
     }
 
     @Override
     public CompletableFuture<List<FResource<Long>>> lockResource(Long resourceId, Long lockId) {
-        long root = resourceId;
-        long lock = lockId;
-        Future<List<FResource<Long>>> future = pool.withTransaction(conn ->
-                descendantAndSelfIds(conn, root)
-                        .flatMap(ids -> lockRowsForUpdate(conn, ids)
-                                .flatMap(rows -> ensureLockable(rows, root))
-                                .flatMap(ignored -> applyLock(conn, ids, lock))
-                                .flatMap(ignored -> loadEntities(conn, ids))));
-        return future.toCompletionStage().toCompletableFuture();
+        return inTransaction(tx -> lockResource(tx, resourceId, lockId));
     }
 
     @Override
     public CompletableFuture<List<FResource<Long>>> unlockResource(Long resourceId, Long lockId) {
-        long root = resourceId;
-        long lock = lockId;
-        Future<List<FResource<Long>>> future = pool.withTransaction(conn ->
-                descendantAndSelfIds(conn, root)
-                        .flatMap(ids -> clearLock(conn, ids, lock)
-                                .flatMap(ignored -> loadEntities(conn, ids))));
-        return future.toCompletionStage().toCompletableFuture();
+        return inTransaction(tx -> unlockResource(tx, resourceId, lockId));
     }
 
     @Override
     public CompletableFuture<List<FResource<Long>>> unlockAll(Long lockId) {
-        long lock = lockId;
-        Future<List<FResource<Long>>> future = pool.withTransaction(conn ->
-                lockedResourceIds(conn, lock).flatMap(ids -> {
-                    if (ids.isEmpty()) {
-                        return Future.succeededFuture(List.of());
-                    }
-                    return clearLock(conn, ids, lock)
-                            .flatMap(ignored -> loadEntities(conn, ids));
-                }));
-        return future.toCompletionStage().toCompletableFuture();
+        return inTransaction(tx -> unlockAll(tx, lockId));
     }
 
     @Override
     public CompletableFuture<Long> createLock() {
-        return pool.withConnection(conn ->
-                        conn.preparedQuery(CREATE_LOCK)
-                                .execute()
-                                .map(rows -> rows.property(MySQLClient.LAST_INSERTED_ID)))
-                .toCompletionStage()
-                .toCompletableFuture();
+        return inTransaction(this::createLock);
     }
 
     @Override
     public CompletableFuture<Long> deleteLock(Long lockId) {
-        return pool.withConnection(conn ->
-                        conn.preparedQuery(DELETE_LOCK)
-                                .execute(Tuple.of(lockId))
-                                .map(ignored -> lockId))
-                .toCompletionStage()
-                .toCompletableFuture();
+        return inTransaction(tx -> deleteLock(tx, lockId));
+    }
+
+    // ---- In the caller's transaction ----
+
+    /** Reads a resource, with its direct parents and all its descendants, in {@code tx}. */
+    public Future<FResource<Long>> getResource(SqlConnection tx, long resourceId) {
+        return requireTransaction(tx).flatMap(ignored -> loadEntity(tx, resourceId));
+    }
+
+    /** Reads resources, in {@code tx}, in the order given. */
+    public Future<List<FResource<Long>>> getResources(SqlConnection tx, List<Long> resourceIds) {
+        return requireTransaction(tx).flatMap(ignored -> loadEntities(tx, resourceIds));
+    }
+
+    /**
+     * Locks a resource and all its descendants with {@code lockId}, in {@code tx}. Fails with a
+     * {@link LockConflictException} if any of them is already locked, or a {@link NoSuchElementException} if the
+     * resource or a descendant doesn't exist; either way, before writing anything. Any other failure may follow
+     * writes. The hierarchy must not change meanwhile: see the class documentation.
+     *
+     * @return the resource and its descendants, locked
+     */
+    public Future<List<FResource<Long>>> lockResource(SqlConnection tx, long resourceId, long lockId) {
+        return requireTransaction(tx).flatMap(ignored -> descendantAndSelfIds(tx, resourceId)
+                .flatMap(ids -> lockRowsForUpdate(tx, ids)
+                        .flatMap(rows -> ensureLockable(rows, ids, resourceId))
+                        .flatMap(ignored2 -> applyLock(tx, ids, lockId))
+                        .flatMap(ignored2 -> loadEntities(tx, ids))));
+    }
+
+    /**
+     * Unlocks a resource and those of its descendants that {@code lockId} holds, in {@code tx}; others are left as
+     * they are.
+     *
+     * @return the resource and its descendants
+     */
+    public Future<List<FResource<Long>>> unlockResource(SqlConnection tx, long resourceId, long lockId) {
+        return requireTransaction(tx).flatMap(ignored -> descendantAndSelfIds(tx, resourceId)
+                .flatMap(ids -> clearLock(tx, ids, lockId)
+                        .flatMap(ignored2 -> loadEntities(tx, ids))));
+    }
+
+    /**
+     * Unlocks every resource {@code lockId} holds, in {@code tx}.
+     *
+     * @return the resources it held, now unlocked
+     */
+    public Future<List<FResource<Long>>> unlockAll(SqlConnection tx, long lockId) {
+        return requireTransaction(tx).flatMap(ignored -> lockedResourceIds(tx, lockId).flatMap(ids -> {
+            if (ids.isEmpty()) {
+                return Future.succeededFuture(List.of());
+            }
+            return clearLock(tx, ids, lockId).flatMap(ignored2 -> loadEntities(tx, ids));
+        }));
+    }
+
+    /**
+     * Creates a lock, in {@code tx}: it exists for others once {@code tx} commits.
+     *
+     * @return its id
+     */
+    public Future<Long> createLock(SqlConnection tx) {
+        return requireTransaction(tx).flatMap(ignored -> tx.preparedQuery(CREATE_LOCK)
+                .execute()
+                .map(rows -> rows.property(MySQLClient.LAST_INSERTED_ID)));
+    }
+
+    /**
+     * Deletes a lock, in {@code tx}. It must hold no resources: unlock them first, e.g. with
+     * {@link #unlockAll(SqlConnection, long)} in the same transaction, or the foreign key from {@code resource} fails
+     * it.
+     *
+     * @return {@code lockId}
+     */
+    public Future<Long> deleteLock(SqlConnection tx, long lockId) {
+        return requireTransaction(tx).flatMap(ignored -> tx.preparedQuery(DELETE_LOCK)
+                .execute(Tuple.of(lockId))
+                .map(ignored2 -> lockId));
+    }
+
+    private <T> CompletableFuture<T> inTransaction(Function<SqlConnection, Future<T>> work) {
+        return pool.withTransaction(work).toCompletionStage().toCompletableFuture();
+    }
+
+    /**
+     * Fails unless {@code tx} is in a transaction begun through Vert.x: without one, each statement commits on its
+     * own, and {@code FOR UPDATE} locks don't protect anything.
+     */
+    private static Future<Void> requireTransaction(SqlConnection tx) {
+        if (tx.transaction() == null) {
+            return Future.failedFuture(new IllegalStateException(
+                    "The connection isn't in a transaction: begin one with SqlConnection.begin() or "
+                            + "Pool.withTransaction"));
+        }
+        return Future.succeededFuture();
     }
 
     /**
@@ -183,24 +258,29 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
     }
 
     /**
-     * Succeeds only if the whole subtree is lockable: fails with a
-     * {@link LockConflictException} if any row already holds a lock, or a
-     * {@link NoSuchElementException} if the root resource row is missing.
+     * Succeeds only if the whole subtree is lockable, checked before anything is written: fails with a
+     * {@link NoSuchElementException} if the root resource, or a descendant an edge names, has no row, or with a
+     * {@link LockConflictException} if any of them already holds a lock.
      */
-    private Future<Void> ensureLockable(List<Row> rows, long rootId) {
-        boolean rootExists = false;
+    private Future<Void> ensureLockable(List<Row> rows, List<Long> ids, long rootId) {
+        Set<Long> found = new HashSet<>();
         for (Row row : rows) {
-            long rowId = row.getLong(COL_RESOURCE_ID);
-            if (rowId == rootId) {
-                rootExists = true;
-            }
-            Long heldBy = row.getLong(COL_LOCK_ID);
-            if (heldBy != null) {
-                return Future.failedFuture(new LockConflictException(rowId, heldBy));
+            found.add(row.getLong(COL_RESOURCE_ID));
+        }
+        if (!found.contains(rootId)) {
+            return Future.failedFuture(new NoSuchElementException("Resource not found: " + rootId));
+        }
+        for (Long id : ids) {
+            if (!found.contains(id)) {
+                return Future.failedFuture(new NoSuchElementException(
+                        "Resource not found: " + id + ", a descendant of " + rootId));
             }
         }
-        if (!rootExists) {
-            return Future.failedFuture(new NoSuchElementException("Resource not found: " + rootId));
+        for (Row row : rows) {
+            Long heldBy = row.getLong(COL_LOCK_ID);
+            if (heldBy != null) {
+                return Future.failedFuture(new LockConflictException(row.getLong(COL_RESOURCE_ID), heldBy));
+            }
         }
         return Future.succeededFuture();
     }

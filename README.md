@@ -53,3 +53,41 @@ Bottomline:
 PXC 9.7 multi-writer is safe for this scheme, given:
 - a. you keep updating the whole subtree and  
 - b. you add deadlock/certification retry on the caller side.
+# Locking in the caller's transaction
+
+Each `FLockerEngine` method runs in a transaction of its own, from the pool. `MySqlFLockerEngine` also has an
+overload of each taking a `SqlConnection`, which runs in the caller's transaction instead, so that locking commits
+or rolls back together with the caller's own writes:
+
+```java
+pool.withTransaction(tx -> engine.createLock(tx)
+        .flatMap(lockId -> engine.lockResource(tx, resourceId, lockId)
+                .flatMap(locked -> tx.preparedQuery("UPDATE my_table ...").execute())));
+```
+
+- The overloads never begin, commit or roll back. `lockResource` checks the whole subtree before writing: its
+  `LockConflictException`, and its `NoSuchElementException` for a missing resource, leave the transaction as it
+  was, so the caller may carry on. Any other failure may follow writes: roll the transaction back.
+- **The resource hierarchy must not change while it's being locked.** Descendants are read from `parenthood`
+  without locking it, so an edge another transaction commits after the caller's snapshot, e.g. under
+  `REPEATABLE READ`, isn't seen, and the resource it adds is left unlocked. Change the hierarchy only while nothing
+  locks the subtrees concerned.
+- The connection must be in a transaction begun through Vert.x (`SqlConnection.begin()` or
+  `Pool.withTransaction`); otherwise the overload fails with an `IllegalStateException`, since `FOR UPDATE` locks
+  would be released at once. A transaction begun with a plain `START TRANSACTION` statement isn't recognised.
+- A lock can only be deleted once it holds no resources: e.g. `unlockAll(tx, lockId)`, then
+  `deleteLock(tx, lockId)`, in one transaction.
+
+# Tests
+
+`MySqlFLockerEngineIT` runs against a real MySQL or MariaDB database only when `FLOCKER_MYSQL_HOST` is set. It
+drops and recreates F-Locker's tables, so use a scratch database:
+
+```shell
+FLOCKER_MYSQL_HOST=127.0.0.1 FLOCKER_MYSQL_DATABASE=flocker_test FLOCKER_MYSQL_USER=flocker \
+FLOCKER_MYSQL_PASSWORD=... gradle :FLockerMySql:test
+```
+
+`FLOCKER_MYSQL_PORT` defaults to 3306. The user needs all privileges on the scratch database, and the global
+`PROCESS` privilege: the concurrency test reads `information_schema.INNODB_TRX` to see the competing statement
+waiting for a lock.
