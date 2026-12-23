@@ -34,6 +34,8 @@ sourceSets {
 dependencies {
     // Their types are part of MySqlFLockerEngine's API
     api project(':FLockerCore')
+    // Its own transactions are guarded against a rollback the database doesn't report
+    api project(':flower-mysql-transactions')
     api 'io.vertx:vertx-mysql-client:4.5.38'
     api 'io.vertx:vertx-sql-client:4.5.38'
     api 'io.vertx:vertx-core:4.5.38'
@@ -56,6 +58,7 @@ dependencies {
     implementation 'com.google.guava:guava:32.0.1-jre'
     implementation 'com.google.guava:guava-testlib:31.1-jre'
 
+    testImplementation testFixtures(project(':flower-mysql-transactions'))
     testImplementation 'org.junit.jupiter:junit-jupiter-api:5.9.1'
     testImplementation 'org.junit.jupiter:junit-jupiter-engine:5.9.1'
     testImplementation 'org.mockito:mockito-all:1.10.19'

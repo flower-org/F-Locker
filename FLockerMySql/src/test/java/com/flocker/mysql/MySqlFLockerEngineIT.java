@@ -11,6 +11,9 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import com.flocker.core.FLock;
 import com.flocker.core.FResource;
+import com.flower.mysql.transactions.FaultProxy;
+import com.flower.mysql.transactions.HiddenRollbackException;
+import com.flower.mysql.transactions.TestDatabases;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.mysqlclient.MySQLBuilder;
@@ -26,6 +29,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -154,6 +158,35 @@ public class MySqlFLockerEngineIT {
     }
 
     /** Locks taken in the caller's transaction commit together with the caller's own writes. */
+    /**
+     * A pool method's transaction rolled back unseen right after it locks the subtree, as on Galera when a conflict
+     * goes to a statement's close: without the guard, its COMMIT would succeed with nothing committed, and the caller
+     * believe it holds the lock. The guard fails it, and nothing is locked.
+     */
+    @Test
+    void aLockRolledBackUnseenFailsAndLocksNothing() throws Exception {
+        long a = engine.createLock().get();
+        MySQLConnectOptions direct = Objects.requireNonNull(options);
+        try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
+            CompletableFuture<Void> applied =
+                    proxy.arm(FaultProxy.Fault.HIDDEN_ROLLBACK, "SET lock_id = ?, ownership_generation");
+            Pool proxied = MySQLBuilder.pool().with(new PoolOptions().setMaxSize(2))
+                    .connectingTo(TestDatabases.proxied(direct, proxy)).using(Objects.requireNonNull(vertx)).build();
+            try {
+                MySqlFLockerEngine through = new MySqlFLockerEngine(proxied, TABLES);
+                ExecutionException e = assertThrows(ExecutionException.class, () -> through.lockResource(1L, a).get());
+                assertInstanceOf(HiddenRollbackException.class, e.getCause(), String.valueOf(e.getCause()));
+                applied.get(30, TimeUnit.SECONDS);
+                assertEquals(Map.of(), locks(), "nothing locked");
+                // The pool's connections are clean: the next lock commits
+                assertEquals(List.of(1L, 2L, 3L), ids(through.lockResource(1L, a).get()));
+            } finally {
+                proxied.close().toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);
+            }
+        }
+        assertEquals(Map.of(1L, a, 2L, a, 3L, a), locks());
+    }
+
     @Test
     void locksCommitWithTheCallersTransaction() throws Exception {
         long lock = await(pool.withTransaction(tx -> engine.createLock(tx)

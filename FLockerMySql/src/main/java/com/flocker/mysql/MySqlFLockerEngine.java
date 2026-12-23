@@ -3,6 +3,7 @@ package com.flocker.mysql;
 import com.flocker.core.FLock;
 import com.flocker.core.FLockerEngine;
 import com.flocker.core.FResource;
+import com.flower.mysql.transactions.GuardedTransactions;
 import io.vertx.core.Future;
 import io.vertx.mysqlclient.MySQLClient;
 import io.vertx.sqlclient.Pool;
@@ -75,11 +76,16 @@ import javax.annotation.Nullable;
  * <h2>Transactions</h2>
  *
  * <p>Every operation comes in two forms. The {@link FLockerEngine} methods each run in a transaction of their own,
- * from the pool. The overloads taking a {@link SqlConnection} run in the caller's transaction instead, so that
+ * from the pool, guarded by {@link GuardedTransactions} against a rollback the database doesn't report: on Galera, a
+ * conflict reported to a prepared statement's close is lost, and the COMMIT would succeed with nothing committed.
+ * Then they fail with {@link com.flower.mysql.transactions.HiddenRollbackException}, and nothing of them committed;
+ * a COMMIT that wasn't acknowledged fails with {@link com.flower.mysql.transactions.CommitOutcomeUnknownException}.
+ * The overloads taking a {@link SqlConnection} run in the caller's transaction instead, so that
  * locking commits or rolls back together with the caller's own writes: they never begin, commit or roll back, and
  * leave the transaction to the caller. The connection must be in a transaction begun through Vert.x
- * ({@link SqlConnection#begin()}, or {@link Pool#withTransaction}): otherwise they fail with an
- * {@link IllegalStateException}, as row locks would be released at once.
+ * ({@link GuardedTransactions#run}, {@link SqlConnection#begin()}, or {@link Pool#withTransaction}): otherwise they
+ * fail with an {@link IllegalStateException}, as row locks would be released at once. Use {@link
+ * GuardedTransactions#run} on Galera.
  *
  * <p>Refusals happen before anything is written, and leave the transaction as it was, so the caller may carry on: a
  * {@link LockConflictException}, {@link HierarchyConflictException}, {@link NotLockedException} or
@@ -486,7 +492,7 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
     }
 
     private <T> CompletableFuture<T> inTransaction(Function<SqlConnection, Future<T>> work) {
-        return pool.withTransaction(work).toCompletionStage().toCompletableFuture();
+        return GuardedTransactions.run(pool, work).toCompletionStage().toCompletableFuture();
     }
 
     /**
@@ -496,8 +502,8 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
     private static Future<Void> requireTransaction(SqlConnection tx) {
         if (tx.transaction() == null) {
             return Future.failedFuture(new IllegalStateException(
-                    "The connection isn't in a transaction: begin one with SqlConnection.begin() or "
-                            + "Pool.withTransaction"));
+                    "The connection isn't in a transaction: begin one with GuardedTransactions.run, "
+                            + "SqlConnection.begin() or Pool.withTransaction"));
         }
         return Future.succeededFuture();
     }

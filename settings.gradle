@@ -1,3 +1,6 @@
 rootProject.name = 'FLocker'
 include 'FLockerCore'
 include 'FLockerMySql'
+// flower-mysql-transactions: beside F-Locker, in Poplavok
+include 'flower-mysql-transactions'
+project(':flower-mysql-transactions').projectDir = file('../flower-mysql-transactions')

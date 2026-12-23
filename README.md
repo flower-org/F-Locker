@@ -71,9 +71,13 @@ unlocked, even if the same lock takes it again, they no longer match.
 The owner fences each transaction that writes on the strength of owning the resource, e.g. saving a Flow:
 
 ```java
-pool.withTransaction(tx -> engine.fence(tx, resourceId, lockId, ownershipGeneration)
+GuardedTransactions.run(pool, tx -> engine.fence(tx, resourceId, lockId, ownershipGeneration)
         .flatMap(ignored -> tx.preparedQuery("UPDATE my_table ...").execute()));
 ```
+
+`GuardedTransactions`, from flower-mysql-transactions, guards the transaction against a rollback the database
+doesn't report: on Galera, a conflict reported to a prepared statement's close is lost, later statements commit on
+their own, and the COMMIT succeeds with nothing to commit. F-Locker's own transactions use it too.
 
 - `fence` fails with an `OwnershipLostException`, before writing anything, if the resource was unlocked since, or
   taken by another lock, or deleted.
