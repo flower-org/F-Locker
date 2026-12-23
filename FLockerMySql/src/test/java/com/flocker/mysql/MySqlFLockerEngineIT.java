@@ -596,6 +596,75 @@ public class MySqlFLockerEngineIT {
         assertEquals(Map.of(1L, lock, 2L, lock, 3L, lock, 5L, lock), locks());
     }
 
+    /**
+     * Creates of new ids don't block each other: Codex's deadlock, two creates of new ids in one gap of the primary
+     * key, each waiting for the other's gap lock to insert. A create no longer reads the missing id with a locking
+     * read, which took that gap lock under {@code REPEATABLE READ}: the second create, of an id above the first's and
+     * one below it, completes while the first's transaction is still open.
+     */
+    @Test
+    void createsOfNewIdsDontBlockEachOther() throws Exception {
+        SqlConnection first = await(pool.getConnection());
+        SqlConnection second = await(pool.getConnection());
+        try {
+            Transaction firstTx = repeatableRead(first);
+            Transaction secondTx = repeatableRead(second);
+            await(engine.createResource(first, 100L, List.of()));
+            // The old create waited here, behind the first's gap lock, until the lock wait timeout
+            engine.createResource(second, 101L, List.of()).toCompletionStage().toCompletableFuture()
+                    .get(5, TimeUnit.SECONDS);
+            engine.createResource(second, 50L, List.of()).toCompletionStage().toCompletableFuture()
+                    .get(5, TimeUnit.SECONDS);
+            await(firstTx.commit());
+            await(secondTx.commit());
+        } finally {
+            await(first.close());
+            await(second.close());
+        }
+        assertEquals(List.of(1L, 2L, 3L, 4L, 50L, 100L, 101L), resourceIds());
+    }
+
+    /**
+     * An existing id is refused by the primary key, with an {@link IllegalStateException}: the failed INSERT writes
+     * nothing, and the caller's transaction carries on. Also an id created by a transaction not yet committed: the
+     * second create waits for it, then is refused.
+     */
+    @Test
+    void anExistingIdIsRefusedAndTheCallerCarriesOn() throws Exception {
+        await(pool.withTransaction(tx -> engine.createResource(tx, 1L, List.of())
+                .<Void>transform(ar -> {
+                    assertInstanceOf(IllegalStateException.class, ar.cause());
+                    return tx.query("INSERT INTO " + MARKER + " VALUES (1)").execute().mapEmpty();
+                })));
+        assertEquals(1L, count(MARKER));
+        assertEquals(List.of(1L, 2L, 3L, 4L), resourceIds());
+
+        SqlConnection first = await(pool.getConnection());
+        SqlConnection second = await(pool.getConnection());
+        try {
+            Transaction firstTx = repeatableRead(first);
+            Transaction secondTx = repeatableRead(second);
+            await(engine.createResource(first, 100L, List.of()));
+            CompletableFuture<MySqlFResource> racing =
+                    engine.createResource(second, 100L, List.of()).toCompletionStage().toCompletableFuture();
+            Thread.sleep(300);
+            assertFalse(racing.isDone(), "waits for the first create's transaction");
+            await(firstTx.commit());
+            assertFailsWith(IllegalStateException.class, racing);
+            await(secondTx.commit());
+        } finally {
+            await(first.close());
+            await(second.close());
+        }
+        assertEquals(List.of(1L, 2L, 3L, 4L, 100L), resourceIds());
+    }
+
+    /** Begins a {@code REPEATABLE READ} transaction on {@code conn}: the isolation that takes gap locks. */
+    private static Transaction repeatableRead(SqlConnection conn) throws Exception {
+        await(conn.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute());
+        return await(conn.begin());
+    }
+
     /** A competing lock waits for the caller's uncommitted one, then sees the conflict once it commits. */
     @Test
     void aCompetingLockWaitsForTheCallersTransaction() throws Exception {

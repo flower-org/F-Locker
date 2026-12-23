@@ -6,6 +6,7 @@ import com.flocker.core.FResource;
 import com.flower.mysql.transactions.GuardedTransactions;
 import io.vertx.core.Future;
 import io.vertx.mysqlclient.MySQLClient;
+import io.vertx.mysqlclient.MySQLException;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.SqlConnection;
@@ -116,6 +117,8 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
 
     /** MySQL error code of a deadlock, or on Galera a certification conflict. */
     public static final int ER_LOCK_DEADLOCK = 1213;
+    /** {@code ER_DUP_ENTRY}: a duplicate key. */
+    static final int ER_DUP_ENTRY = 1062;
 
     private static final String FOR_UPDATE = "FOR UPDATE";
     private static final String SHARED = "LOCK IN SHARE MODE";
@@ -372,17 +375,17 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
                                 + locks));
                     }
                     @Nullable Long inherited = locks.isEmpty() ? null : locks.iterator().next();
-                    return lockRows(tx, List.of(resourceId), FOR_UPDATE).flatMap(existing -> {
-                        if (!existing.isEmpty()) {
-                            return Future.failedFuture(new IllegalStateException(
-                                    "Resource already exists: " + resourceId));
-                        }
-                        return tx.preparedQuery(insertResource).execute(Tuple.of(resourceId, inherited))
-                                .flatMap(ignored -> insertEdges(tx, parents, resourceId))
-                                .flatMap(ignored -> bumpHierarchy(tx, parents))
-                                .flatMap(ignored -> load(tx, List.of(resourceId)))
-                                .map(created -> created.get(0));
-                    });
+                    // Inserted without reading the id first: a locking read of a missing id takes a gap lock, and
+                    // concurrent creates of new ids, landing in the same gap, deadlock on their inserts. The primary
+                    // key refuses an existing id instead; the failed INSERT writes nothing.
+                    return tx.preparedQuery(insertResource).execute(Tuple.of(resourceId, inherited))
+                            .recover(error -> Future.failedFuture(isDuplicate(error)
+                                    ? new IllegalStateException("Resource already exists: " + resourceId, error)
+                                    : error))
+                            .flatMap(ignored -> insertEdges(tx, parents, resourceId))
+                            .flatMap(ignored -> bumpHierarchy(tx, parents))
+                            .flatMap(ignored -> load(tx, List.of(resourceId)))
+                            .map(created -> created.get(0));
                 });
     }
 
@@ -606,6 +609,11 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
                     }
                     return resources;
                 }));
+    }
+
+    /** The resource's INSERT found its id taken: {@link MySQLException} 1062. */
+    private static boolean isDuplicate(Throwable error) {
+        return error instanceof MySQLException && ((MySQLException) error).getErrorCode() == ER_DUP_ENTRY;
     }
 
     /**
