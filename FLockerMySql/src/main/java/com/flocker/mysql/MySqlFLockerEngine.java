@@ -4,6 +4,7 @@ import com.flocker.core.FLock;
 import com.flocker.core.FLockerEngine;
 import com.flocker.core.FResource;
 import com.flower.mysql.transactions.GuardedTransactions;
+import com.flower.mysql.transactions.TransactionObserver;
 import io.vertx.core.Future;
 import io.vertx.mysqlclient.MySQLClient;
 import io.vertx.mysqlclient.MySQLException;
@@ -123,7 +124,23 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
     private static final String FOR_UPDATE = "FOR UPDATE";
     private static final String SHARED = "LOCK IN SHARE MODE";
 
+    /*
+     * The operation labels of the pool methods' transactions, as reported to a TransactionObserver: one per method.
+     * The methods taking the caller's connection report nothing: the caller's transaction does.
+     */
+    public static final String OP_GET_RESOURCE = "flocker.getResource";
+    public static final String OP_GET_RESOURCES = "flocker.getResources";
+    public static final String OP_LOCK_RESOURCE = "flocker.lockResource";
+    public static final String OP_UNLOCK_RESOURCE = "flocker.unlockResource";
+    public static final String OP_UNLOCK_ALL = "flocker.unlockAll";
+    public static final String OP_CREATE_LOCK = "flocker.createLock";
+    public static final String OP_DELETE_LOCK = "flocker.deleteLock";
+    public static final String OP_CREATE_RESOURCE = "flocker.createResource";
+    public static final String OP_DELETE_RESOURCE = "flocker.deleteResource";
+    public static final String OP_DELETE_UNLOCKED_RESOURCE = "flocker.deleteUnlockedResource";
+
     private final Pool pool;
+    private final TransactionObserver observer;
 
     private final String createLock;
     private final String deleteLock;
@@ -149,7 +166,16 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
     }
 
     public MySqlFLockerEngine(Pool pool, FLockerTables tables) {
+        this(pool, tables, TransactionObserver.NONE);
+    }
+
+    /**
+     * An engine reporting each of its pool methods' transactions to {@code observer}, labelled with the method's
+     * {@code OP_} constant.
+     */
+    public MySqlFLockerEngine(Pool pool, FLockerTables tables, TransactionObserver observer) {
         this.pool = Objects.requireNonNull(pool, "pool");
+        this.observer = Objects.requireNonNull(observer, "observer");
         createLock = tables.render("INSERT INTO {lock} () VALUES ()");
         deleteLock = tables.render("DELETE FROM {lock} WHERE lock_id = ?");
         selectLock = tables.render("SELECT lock_id FROM {lock} WHERE lock_id = ? " + SHARED);
@@ -179,57 +205,59 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
 
     @Override
     public CompletableFuture<FResource<Long>> getResource(Long resourceId) {
-        return inTransaction(tx -> getResource(tx, resourceId).map(resource -> resource));
+        return inTransaction(OP_GET_RESOURCE, tx -> getResource(tx, resourceId).map(resource -> resource));
     }
 
     @Override
     public CompletableFuture<List<FResource<Long>>> getResources(List<Long> resourceIds) {
-        return inTransaction(tx -> getResources(tx, resourceIds).map(MySqlFLockerEngine::widen));
+        return inTransaction(OP_GET_RESOURCES, tx -> getResources(tx, resourceIds).map(MySqlFLockerEngine::widen));
     }
 
     @Override
     public CompletableFuture<List<FResource<Long>>> lockResource(Long resourceId, Long lockId) {
-        return inTransaction(tx -> lockResource(tx, resourceId, lockId).map(MySqlFLockerEngine::widen));
+        return inTransaction(
+                OP_LOCK_RESOURCE, tx -> lockResource(tx, resourceId, lockId).map(MySqlFLockerEngine::widen));
     }
 
     @Override
     public CompletableFuture<List<FResource<Long>>> unlockResource(Long resourceId, Long lockId) {
-        return inTransaction(tx -> unlockResource(tx, resourceId, lockId).map(MySqlFLockerEngine::widen));
+        return inTransaction(
+                OP_UNLOCK_RESOURCE, tx -> unlockResource(tx, resourceId, lockId).map(MySqlFLockerEngine::widen));
     }
 
     @Override
     public CompletableFuture<List<FResource<Long>>> unlockAll(Long lockId) {
-        return inTransaction(tx -> unlockAll(tx, lockId).map(MySqlFLockerEngine::widen));
+        return inTransaction(OP_UNLOCK_ALL, tx -> unlockAll(tx, lockId).map(MySqlFLockerEngine::widen));
     }
 
     @Override
     public CompletableFuture<Long> createLock() {
-        return inTransaction(this::createLock);
+        return inTransaction(OP_CREATE_LOCK, this::createLock);
     }
 
     @Override
     public CompletableFuture<Long> deleteLock(Long lockId) {
-        return inTransaction(tx -> deleteLock(tx, lockId));
+        return inTransaction(OP_DELETE_LOCK, tx -> deleteLock(tx, lockId));
     }
 
     /** {@link #createResource(SqlConnection, long, List)}, in a transaction of its own. */
     public CompletableFuture<MySqlFResource> createResource(long resourceId, List<Long> parentIds) {
-        return inTransaction(tx -> createResource(tx, resourceId, parentIds));
+        return inTransaction(OP_CREATE_RESOURCE, tx -> createResource(tx, resourceId, parentIds));
     }
 
     /** {@link #deleteResource(SqlConnection, long, long, long)}, in a transaction of its own. */
     public CompletableFuture<Void> deleteResource(long resourceId, long lockId, long ownershipGeneration) {
-        return inTransaction(tx -> deleteResource(tx, resourceId, lockId, ownershipGeneration));
+        return inTransaction(OP_DELETE_RESOURCE, tx -> deleteResource(tx, resourceId, lockId, ownershipGeneration));
     }
 
     /** {@link #deleteResource(SqlConnection, long, long)}, in a transaction of its own. */
     public CompletableFuture<Void> deleteResource(long resourceId, long lockId) {
-        return inTransaction(tx -> deleteResource(tx, resourceId, lockId));
+        return inTransaction(OP_DELETE_RESOURCE, tx -> deleteResource(tx, resourceId, lockId));
     }
 
     /** {@link #deleteUnlockedResource(SqlConnection, long)}, in a transaction of its own. */
     public CompletableFuture<Void> deleteUnlockedResource(long resourceId) {
-        return inTransaction(tx -> deleteUnlockedResource(tx, resourceId));
+        return inTransaction(OP_DELETE_UNLOCKED_RESOURCE, tx -> deleteUnlockedResource(tx, resourceId));
     }
 
     // ---- In the caller's transaction ----
@@ -494,8 +522,8 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
         return new ArrayList<>(resources);
     }
 
-    private <T> CompletableFuture<T> inTransaction(Function<SqlConnection, Future<T>> work) {
-        return GuardedTransactions.run(pool, work).toCompletionStage().toCompletableFuture();
+    private <T> CompletableFuture<T> inTransaction(String operation, Function<SqlConnection, Future<T>> work) {
+        return GuardedTransactions.run(pool, operation, observer, work).toCompletionStage().toCompletableFuture();
     }
 
     /**

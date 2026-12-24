@@ -13,7 +13,9 @@ import com.flocker.core.FLock;
 import com.flocker.core.FResource;
 import com.flower.mysql.transactions.FaultProxy;
 import com.flower.mysql.transactions.HiddenRollbackException;
+import com.flower.mysql.transactions.RecordingObserver;
 import com.flower.mysql.transactions.TestDatabases;
+import com.flower.mysql.transactions.TransactionEvent;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.mysqlclient.MySQLBuilder;
@@ -119,6 +121,8 @@ public class MySqlFLockerEngineIT {
     /** The pool-based methods, each in a transaction of its own, delegating to the overloads. */
     @Test
     void poolMethodsLockAndUnlockASubtree() throws Exception {
+        RecordingObserver observer = new RecordingObserver();
+        MySqlFLockerEngine engine = new MySqlFLockerEngine(pool, TABLES, observer);
         long a = engine.createLock().get();
         long b = engine.createLock().get();
 
@@ -155,6 +159,22 @@ public class MySqlFLockerEngineIT {
         assertFailsWith(NoSuchElementException.class, engine.lockResource(99L, b));
         assertFailsWith(NoSuchElementException.class, engine.lockResource(1L, a));
         assertEquals(Map.of(), locks());
+
+        // Each pool method's transaction, reported once, with its label: committed, or rolled back when refused
+        List<TransactionEvent> events = observer.events();
+        for (TransactionEvent event : events) {
+            assertEquals(TransactionEvent.ConnectionDisposition.RETURNED, event.connection(), event.toString());
+        }
+        assertEquals(MySqlFLockerEngine.OP_CREATE_LOCK, events.get(0).operation());
+        assertEquals(TransactionEvent.Outcome.COMMITTED, events.get(0).outcome());
+        List<TransactionEvent> refused = events.subList(events.size() - 3, events.size());
+        assertEquals(
+                List.of(MySqlFLockerEngine.OP_GET_RESOURCE, MySqlFLockerEngine.OP_LOCK_RESOURCE,
+                        MySqlFLockerEngine.OP_LOCK_RESOURCE),
+                refused.stream().map(TransactionEvent::operation).toList());
+        for (TransactionEvent event : refused) {
+            assertEquals(TransactionEvent.Outcome.ROLLED_BACK, event.outcome(), event.toString());
+        }
     }
 
     /** Locks taken in the caller's transaction commit together with the caller's own writes. */
