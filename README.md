@@ -147,8 +147,9 @@ pool.withTransaction(tx -> engine.createLock(tx)
 - The overloads never begin, commit or roll back, and don't retry.
 - Refusals happen before anything is written, and leave the transaction as it was, so the caller may carry on:
   `LockConflictException`, `HierarchyConflictException`, `NotLockedException`, `OwnershipLostException`, a
-  `NoSuchElementException` for a missing resource or lock, and an `IllegalStateException` for creating an existing
-  resource. Any other failure may follow writes: roll the transaction back.
+  `NoSuchElementException` for a missing resource or lock (`ResourceNotFoundException`, `LockNotFoundException`),
+  and an `IllegalStateException` for creating an existing resource. Any other failure may follow writes: roll the
+  transaction back. `lockResource` checks the lock before the resource.
 - The connection must be in a transaction begun through Vert.x (`SqlConnection.begin()` or
   `Pool.withTransaction`); otherwise the overload fails with an `IllegalStateException`, since row locks would be
   released at once. A transaction begun with a plain `START TRANSACTION` statement isn't recognised.

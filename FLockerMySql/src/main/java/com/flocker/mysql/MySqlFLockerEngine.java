@@ -92,7 +92,8 @@ import javax.annotation.Nullable;
  * <p>Refusals happen before anything is written, and leave the transaction as it was, so the caller may carry on: a
  * {@link LockConflictException}, {@link HierarchyConflictException}, {@link NotLockedException} or
  * {@link OwnershipLostException}, a
- * {@link NoSuchElementException} for a missing resource or lock, or an {@link IllegalStateException} for an
+ * {@link NoSuchElementException} for a missing resource or lock ({@link ResourceNotFoundException},
+ * {@link LockNotFoundException}), or an {@link IllegalStateException} for an
  * existing one. Any other failure may follow writes: roll the transaction back.
  *
  * <h2>Concurrency</h2>
@@ -390,7 +391,7 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
                     Set<Long> locks = new TreeSet<>();
                     for (long parent : parents) {
                         if (!parentLocks.containsKey(parent)) {
-                            return Future.failedFuture(new NoSuchElementException("Parent not found: " + parent));
+                            return Future.failedFuture(new ResourceNotFoundException("Parent not found: " + parent, parent));
                         }
                         Long lock = parentLocks.get(parent);
                         if (lock != null) {
@@ -484,7 +485,7 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
                             .flatMap(rows -> {
                                 if (!rows.containsKey(resourceId)) {
                                     return Future.failedFuture(
-                                            new NoSuchElementException("Resource not found: " + resourceId));
+                                            new ResourceNotFoundException("Resource not found: " + resourceId, resourceId));
                                 }
                                 Long heldBy = rows.get(resourceId);
                                 if (lockId != null && generation != null && (!lockId.equals(heldBy)
@@ -542,7 +543,7 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
     /** Share-locks the lock's row, so it can't be deleted meanwhile, or fails if it doesn't exist. */
     private Future<Void> requireLock(SqlConnection tx, long lockId) {
         return tx.preparedQuery(selectLock).execute(Tuple.of(lockId)).flatMap(rows -> rows.size() == 0
-                ? Future.failedFuture(new NoSuchElementException("Lock not found: " + lockId))
+                ? Future.failedFuture(new LockNotFoundException(lockId))
                 : Future.succeededFuture());
     }
 
@@ -598,7 +599,7 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
         return lockRows(tx, sorted, mode, subtree.generationOf).flatMap(locks -> {
             for (long id : sorted) {
                 if (!locks.containsKey(id)) {
-                    return Future.failedFuture(new NoSuchElementException("Resource not found: " + id));
+                    return Future.failedFuture(new ResourceNotFoundException("Resource not found: " + id, id));
                 }
             }
             subtree.lockOf.putAll(locks);

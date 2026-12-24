@@ -155,9 +155,11 @@ public class MySqlFLockerEngineIT {
         engine.unlockAll(b).get();
         assertEquals(a, engine.deleteLock(a).get());
         assertEquals(List.of(b), lockIds());
-        assertFailsWith(NoSuchElementException.class, engine.getResource(99L));
-        assertFailsWith(NoSuchElementException.class, engine.lockResource(99L, b));
-        assertFailsWith(NoSuchElementException.class, engine.lockResource(1L, a));
+        assertFailsWith(ResourceNotFoundException.class, engine.getResource(99L));
+        assertFailsWith(ResourceNotFoundException.class, engine.lockResource(99L, b));
+        // The lock is checked first, and its absence has a type of its own: a cleanup deleted it, say
+        assertEquals(a, ((LockNotFoundException) assertFailsWith(LockNotFoundException.class,
+                engine.lockResource(1L, a)).getCause()).lockId());
         assertEquals(Map.of(), locks());
 
         // Each pool method's transaction, reported once, with its label: committed, or rolled back when refused
@@ -341,7 +343,8 @@ public class MySqlFLockerEngineIT {
     void creationIsRefusedForBadParentsOrAnExistingResource() throws Exception {
         assertFailsWith(IllegalStateException.class, engine.createResource(1L, List.of()));
         assertFailsWith(IllegalStateException.class, engine.createResource(3L, List.of(1L)));
-        assertFailsWith(NoSuchElementException.class, engine.createResource(5L, List.of(3L, 99L)));
+        assertEquals(99L, ((ResourceNotFoundException) assertFailsWith(ResourceNotFoundException.class,
+                engine.createResource(5L, List.of(3L, 99L))).getCause()).resourceId());
         assertFailsWith(IllegalArgumentException.class, engine.createResource(5L, List.of(5L)));
         assertEquals(List.of(1L, 2L, 3L, 4L), resourceIds());
         assertEquals(List.of("1->2", "2->3"), edges());
