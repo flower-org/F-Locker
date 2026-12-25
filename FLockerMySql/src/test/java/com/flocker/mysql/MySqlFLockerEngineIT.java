@@ -12,6 +12,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import com.flocker.core.FLock;
 import com.flocker.core.FResource;
 import com.flower.mysql.transactions.FaultProxy;
+import com.flower.mysql.transactions.GuardedTransactions;
 import com.flower.mysql.transactions.HiddenRollbackException;
 import com.flower.mysql.transactions.RecordingObserver;
 import com.flower.mysql.transactions.TestDatabases;
@@ -32,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -261,6 +263,172 @@ public class MySqlFLockerEngineIT {
         assertEquals(Map.of(3L, a, 4L, b), locks());
     }
 
+    // ---- Locking a leaf ----
+
+    /** A leaf is locked if it's free, and its new generation returned: the token of {@code lockResource}'s. */
+    @Test
+    void aLeafIsLockedOnlyIfItsFree() throws Exception {
+        long a = engine.createLock().get();
+        long b = engine.createLock().get();
+        assertEquals(OptionalLong.of(1), tryLockLeaf(4L, a));
+        assertEquals(Map.of(4L, a), locks());
+
+        // Held by another lock, or by the same one: empty, and nothing is written
+        assertEquals(OptionalLong.empty(), tryLockLeaf(4L, b));
+        assertEquals(OptionalLong.empty(), tryLockLeaf(4L, a));
+        assertEquals(Map.of(4L, a), locks());
+        assertEquals(1L, generations().get(4L));
+        // Missing: the same
+        assertEquals(OptionalLong.empty(), tryLockLeaf(99L, a));
+        assertEquals(List.of(1L, 2L, 3L, 4L), resourceIds());
+
+        // The generation returned is the one stored: it fences, and counts the unlock in between
+        fenceAndMark(4L, a, 1L, 1);
+        engine.unlockAll(a).get();
+        assertEquals(OptionalLong.of(3), tryLockLeaf(4L, b));
+        assertEquals(3L, generations().get(4L));
+        assertOwnershipLost(4L, a, 1L);
+        fenceAndMark(4L, b, 3L, 2);
+    }
+
+    /** The lock is checked first: gone, it's told apart from a resource that's held. */
+    @Test
+    void aLeafIsntLockedWithAMissingLock() throws Exception {
+        long a = engine.createLock().get();
+        engine.deleteLock(a).get();
+        ExecutionException e = assertThrows(ExecutionException.class, () -> tryLockLeaf(4L, a));
+        assertEquals(a, assertInstanceOf(LockNotFoundException.class, e.getCause()).lockId());
+        assertEquals(Map.of(), locks());
+        assertEquals(0L, generations().get(4L));
+    }
+
+    /** Losing a leaf leaves the transaction usable: the caller carries on, and commits. */
+    @Test
+    void aLostLeafLeavesTheTransactionUsable() throws Exception {
+        long a = engine.createLock().get();
+        long b = engine.createLock().get();
+        assertEquals(OptionalLong.of(1), tryLockLeaf(3L, a));
+        OptionalLong other = await(pool.withTransaction(tx -> engine.tryLockLeaf(tx, 3L, b)
+                .flatMap(lost -> {
+                    assertEquals(OptionalLong.empty(), lost);
+                    return engine.tryLockLeaf(tx, 4L, b);
+                })));
+        assertEquals(OptionalLong.of(1), other);
+        assertEquals(Map.of(3L, a, 4L, b), locks());
+    }
+
+    /** Rolled back, a leaf's lock leaves neither the lock nor the generation; the next one gets the same generation. */
+    @Test
+    void aRolledBackLeafLockLeavesNothing() throws Exception {
+        long a = engine.createLock().get();
+        SqlConnection conn = await(pool.getConnection());
+        try {
+            Transaction tx = await(conn.begin());
+            assertEquals(OptionalLong.of(1), await(engine.tryLockLeaf(conn, 4L, a)));
+            await(tx.rollback());
+        } finally {
+            await(conn.close());
+        }
+        assertEquals(Map.of(), locks());
+        assertEquals(0L, generations().get(4L));
+        assertEquals(OptionalLong.of(1), tryLockLeaf(4L, a));
+    }
+
+    /** A leaf's lock and {@code lockResource} exclude each other, over the hierarchy too. */
+    @Test
+    void aLeafLockAndASubtreeLockExcludeEachOther() throws Exception {
+        long a = engine.createLock().get();
+        long b = engine.createLock().get();
+        assertEquals(OptionalLong.of(1), tryLockLeaf(3L, a));
+        assertConflict(engine.lockResource(1L, b), 3L, a);
+        assertEquals(Map.of(3L, a), locks());
+
+        engine.unlockResource(3L, a).get();
+        assertEquals(List.of(1L, 2L, 3L), ids(engine.lockResource(1L, b).get()));
+        assertEquals(OptionalLong.empty(), tryLockLeaf(3L, a));
+        assertEquals(Map.of(1L, b, 2L, b, 3L, b), locks());
+    }
+
+    /** Of many transactions competing for a leaf, each with a lock of its own, one gets it, and its generation. */
+    @Test
+    void oneOfManyCompetitorsLocksALeaf() throws Exception {
+        int competitors = 8;
+        List<Long> lockIds = new ArrayList<>();
+        for (int i = 0; i < competitors; i++) {
+            lockIds.add(engine.createLock().get());
+        }
+        Pool wide = MySQLBuilder.pool().with(new PoolOptions().setMaxSize(competitors))
+                .connectingTo(Objects.requireNonNull(options)).using(Objects.requireNonNull(vertx)).build();
+        try {
+            for (int round = 0; round < 20; round++) {
+                long expected = 2L * round + 1;
+                List<Future<OptionalLong>> attempts = new ArrayList<>();
+                for (long lock : lockIds) {
+                    attempts.add(GuardedTransactions.run(wide, tx -> engine.tryLockLeaf(tx, 4L, lock)));
+                }
+                List<Long> winners = new ArrayList<>();
+                for (int i = 0; i < competitors; i++) {
+                    OptionalLong generation = await(attempts.get(i));
+                    if (generation.isPresent()) {
+                        assertEquals(expected, generation.getAsLong());
+                        winners.add(lockIds.get(i));
+                    }
+                }
+                assertEquals(1, winners.size(), "round " + round + ": " + winners);
+                assertEquals(Map.of(4L, winners.get(0)), locks());
+                assertEquals(expected, generations().get(4L));
+                engine.unlockAll(winners.get(0)).get();
+            }
+        } finally {
+            await(wide.close());
+        }
+    }
+
+    /** A competing leaf lock waits for an uncommitted one: it loses if that commits. */
+    @Test
+    void aCompetingLeafLockWaitsThenLoses() throws Exception {
+        long a = engine.createLock().get();
+        long b = engine.createLock().get();
+        CompletableFuture<OptionalLong> competing =
+                competeWith(tx -> engine.tryLockLeaf(tx, 4L, a), () -> tryingLeaf(4L, b));
+        assertEquals(OptionalLong.empty(), competing.get(30, TimeUnit.SECONDS));
+        assertEquals(Map.of(4L, a), locks());
+        assertEquals(1L, generations().get(4L));
+    }
+
+    /**
+     * Deleting a lock races a leaf's locking with it. Deleted first, the lock isn't found. Locked first, the deletion
+     * waits, and the foreign key then refuses it; a cleanup, unlocking everything first, waits for the leaf itself.
+     */
+    @Test
+    void lockingALeafRacesDeletingItsLock() throws Exception {
+        long a = engine.createLock().get();
+        CompletableFuture<OptionalLong> locking =
+                competeWith(tx -> engine.deleteLock(tx, a), () -> tryingLeaf(4L, a));
+        assertFailsWith(LockNotFoundException.class, locking);
+        assertEquals(Map.of(), locks());
+
+        long b = engine.createLock().get();
+        CompletableFuture<Long> deleting =
+                competeWith(tx -> engine.tryLockLeaf(tx, 4L, b), () -> engine.deleteLock(b));
+        ExecutionException held = assertFailsWith(MySQLException.class, deleting);
+        assertEquals(1451, ((MySQLException) held.getCause()).getErrorCode());
+        assertEquals(Map.of(4L, b), locks());
+
+        await(pool.withTransaction(tx -> engine.unlockAll(tx, b).flatMap(ignored -> engine.deleteLock(tx, b))));
+        assertEquals(Map.of(), locks());
+        assertEquals(List.of(), lockIds());
+    }
+
+    private static CompletableFuture<OptionalLong> tryingLeaf(long resourceId, long lockId) {
+        return GuardedTransactions.run(pool, tx -> engine.tryLockLeaf(tx, resourceId, lockId))
+                .toCompletionStage().toCompletableFuture();
+    }
+
+    private static OptionalLong tryLockLeaf(long resourceId, long lockId) throws Exception {
+        return tryingLeaf(resourceId, lockId).get(30, TimeUnit.SECONDS);
+    }
+
     /** Releasing everything a lock holds and deleting it, in one transaction: the order a cleanup needs. */
     @Test
     void unlockAllThenDeleteLockInOneTransaction() throws Exception {
@@ -286,6 +454,7 @@ public class MySqlFLockerEngineIT {
                     c -> engine.getResource(c, 1L),
                     c -> engine.getResources(c, List.of(1L)),
                     c -> engine.lockResource(c, 1L, lock),
+                    c -> engine.tryLockLeaf(c, 4L, lock),
                     c -> engine.unlockResource(c, 1L, lock),
                     c -> engine.unlockAll(c, lock),
                     engine::createLock,
@@ -852,6 +1021,49 @@ public class MySqlFLockerEngineIT {
         } finally {
             await(member1.close());
             await(member2.close());
+        }
+    }
+
+    /**
+     * On two Galera members: both lock the same leaf, each on its own member, where it's free, and both reach commit.
+     * Both write its row, so the second to commit is rolled back with error 1213, whichever member it's on; retried,
+     * it finds the leaf held.
+     */
+    @Test
+    void onGaleraOnlyOneMembersLeafLockCommits() throws Exception {
+        String host2 = System.getenv("FLOCKER_GALERA_HOST_2");
+        assumeTrue(host2 != null, "FLOCKER_GALERA_HOST_2 not set");
+        Pool[] members = galeraMembers(host2);
+        try {
+            for (int first = 0; first < 2; first++) {
+                Pool winning = members[first];
+                Pool losing = members[1 - first];
+                long a = new MySqlFLockerEngine(winning, TABLES).createLock().get();
+                long b = new MySqlFLockerEngine(losing, TABLES).createLock().get();
+                long expected = 2L * first + 1;
+                // The engine's transaction methods run on the connection given, whichever member it's to
+                assertEquals(Map.of(), locks(winning));
+                assertEquals(Map.of(), locks(losing));
+                SqlConnection conn = await(losing.getConnection());
+                try {
+                    Transaction tx = await(conn.begin());
+                    assertEquals(OptionalLong.of(expected), await(engine.tryLockLeaf(conn, 4L, b)));
+                    assertEquals(OptionalLong.of(expected),
+                            await(GuardedTransactions.run(winning, other -> engine.tryLockLeaf(other, 4L, a))));
+                    assertGaleraConflict(assertThrows(ExecutionException.class, () -> await(tx.commit())));
+                } finally {
+                    await(conn.close());
+                }
+                assertEquals(Map.of(4L, a), locks(losing));
+                assertEquals(OptionalLong.empty(),
+                        await(GuardedTransactions.run(losing, retry -> engine.tryLockLeaf(retry, 4L, b))));
+                new MySqlFLockerEngine(winning, TABLES).unlockAll(a).get();
+            }
+            assertSameOnBoth(members[0], members[1]);
+            assertCausalReads();
+        } finally {
+            await(members[0].close());
+            await(members[1].close());
         }
     }
 

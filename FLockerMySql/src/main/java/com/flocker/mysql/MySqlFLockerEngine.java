@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
@@ -52,7 +53,8 @@ import javax.annotation.Nullable;
  *       {@link HierarchyConflictException} if any of them still has a locked parent outside what it unlocks: unlock
  *       from the topmost locked resource, or use {@code unlockAll}.</li>
  * </ul>
- * A resource can still be locked on its own, while its ancestors are unlocked.
+ * A resource can still be locked on its own, while its ancestors are unlocked. {@link #tryLockLeaf} locks one resource
+ * without looking for descendants: only for resources the caller knows have none.
  *
  * <h2>Ownership and fencing</h2>
  *
@@ -153,6 +155,7 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
     /** %s: placeholders. */
     private final String selectParentEdges;
     private final String setLock;
+    private final String setLeafLock;
     private final String clearLock;
     private final String fence;
     private final String selectHeld;
@@ -188,6 +191,10 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
                 + " WHERE child_resource_id IN (%s) ORDER BY child_resource_id, parent_resource_id " + SHARED);
         setLock = tables.render("UPDATE {resource} SET lock_id = ?, ownership_generation = ownership_generation + 1"
                 + " WHERE resource_id IN (%s)");
+        // LAST_INSERT_ID(expr) returns expr, and reports it in the statement's reply: the new generation, unread
+        setLeafLock = tables.render("UPDATE {resource} SET lock_id = ?,"
+                + " ownership_generation = LAST_INSERT_ID(ownership_generation + 1)"
+                + " WHERE resource_id = ? AND lock_id IS NULL");
         clearLock = tables.render("UPDATE {resource} SET lock_id = NULL,"
                 + " ownership_generation = ownership_generation + 1 WHERE lock_id = ? AND resource_id IN (%s)");
         fence = tables.render("UPDATE {resource} SET fence_count = fence_count + 1"
@@ -297,6 +304,41 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
                         }
                     }
                     return execute(tx, setLock, subtree.order, lockId).flatMap(ignored -> load(tx, subtree.order));
+                });
+    }
+
+    /**
+     * Locks a resource that has no children with {@code lockId}, in {@code tx}, if it's unlocked: {@link
+     * #lockResource(SqlConnection, long, long)} for a leaf, in two statements, the lock's check and one conditional
+     * {@code UPDATE}. Losing it is an expected result, not a failure: empty, nothing written, and the caller may carry
+     * on.
+     *
+     * <p><b>The caller guarantees that the resource has no children</b>, e.g. as it never creates any: it isn't
+     * checked. Locking a parent so would leave its descendants without its lock.
+     *
+     * <p>Of transactions competing for the resource on one server, one gets it: the {@code UPDATE} waits for a
+     * competitor's to end, and then sees whether it committed. On Galera, competitors on different members may both
+     * get it, and write the same row, so only one of them commits, as with {@code lockResource}.
+     *
+     * @return the resource's ownership generation, now that {@code lockId} holds it: with it, the token to fence
+     *     with, once {@code tx} commits; or empty if a lock holds it, {@code lockId} included, or it doesn't exist.
+     *     Which of these isn't told, as that takes another read. Fails, before writing anything, with a {@link
+     *     LockNotFoundException} if the lock doesn't exist.
+     */
+    public Future<OptionalLong> tryLockLeaf(SqlConnection tx, long resourceId, long lockId) {
+        return requireTransaction(tx)
+                .flatMap(ignored -> requireLock(tx, lockId))
+                .flatMap(ignored -> tx.preparedQuery(setLeafLock).execute(Tuple.of(lockId, resourceId)))
+                .flatMap(rows -> {
+                    if (rows.rowCount() == 0) {
+                        return Future.succeededFuture(OptionalLong.empty());
+                    }
+                    Long generation = rows.property(MySQLClient.LAST_INSERTED_ID);
+                    // At least 1, having just been incremented. Without it there's no token: the caller rolls back
+                    return generation != null && generation > 0
+                            ? Future.succeededFuture(OptionalLong.of(generation))
+                            : Future.failedFuture(new IllegalStateException("Resource " + resourceId
+                                    + " was locked, but its ownership generation wasn't reported: " + generation));
                 });
     }
 

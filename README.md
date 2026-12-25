@@ -61,6 +61,10 @@ Resources form a DAG: a resource may have several parents.
     parent of a shared descendant: unlock from the topmost locked resource, or use `unlockAll`.
 
   A resource can still be locked on its own, while its ancestors are unlocked.
+- **`tryLockLeaf(tx, id, lockId)` is a cheaper `lockResource` for a resource without children:** after checking the
+  lock, one conditional `UPDATE` takes the resource if it's unlocked. It returns the new ownership generation, or
+  empty if the resource is locked or doesn't exist. The caller guarantees that there are no children: it isn't
+  checked, and locking a parent so would leave its descendants without its lock.
 
 # Ownership and fencing
 
@@ -117,7 +121,8 @@ certification lets only one of them commit if their write sets share a row. So e
 decision rests on:
 
 - `lockResource` and `unlockResource` write every resource they lock or unlock, i.e. the whole subtree, not just
-  its root. If they only wrote the root, Galera would stop catching conflicts on descendants.
+  its root. If they only wrote the root, Galera would stop catching conflicts on descendants. `tryLockLeaf`
+  writes the one resource it locks.
 - `createResource` and the delete methods increment the parents' `hierarchy_version`, so that a hierarchy change
   conflicts with a concurrent lock or unlock of the parents, and with another change under the same parent.
 - `fence` increments the resource's `fence_count`, so that the owner's transaction conflicts with a concurrent
