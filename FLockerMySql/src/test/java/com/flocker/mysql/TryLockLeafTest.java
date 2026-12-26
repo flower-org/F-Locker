@@ -25,11 +25,10 @@ import org.junit.jupiter.api.Test;
 /**
  * {@link MySqlFLockerEngine#tryLockLeaf}'s and {@link MySqlFLockerEngine#createLockedLeaf}'s statements, and what
  * they make of their replies, without a database: a
- * connection answering their two statements as told. What the database does with them is {@code
+ * connection answering each one's statement as told. What the database does with them is {@code
  * MySqlFLockerEngineIT}'s.
  */
 class TryLockLeafTest {
-    private static final String CHECK = "SELECT lock_id FROM `lock` WHERE lock_id = ? LOCK IN SHARE MODE [7]";
     private static final String UPDATE = "UPDATE `resource` SET lock_id = ?,"
             + " ownership_generation = LAST_INSERT_ID(ownership_generation + 1)"
             + " WHERE resource_id = ? AND lock_id IS NULL [7, 5]";
@@ -39,15 +38,14 @@ class TryLockLeafTest {
 
     private final List<String> statements = new ArrayList<>();
     private boolean inTransaction = true;
-    private int lockRows = 1;
     private int updated = 1;
     @Nullable private Long lastInsertId = 3L;
-    @Nullable private Throwable insertFailure;
+    @Nullable private Throwable writeFailure;
 
     @Test
-    void aFreeLeafIsLockedInTwoStatements() {
+    void aFreeLeafIsLockedInOneStatement() {
         assertEquals(OptionalLong.of(3), tryLock().result());
-        assertEquals(List.of(CHECK, UPDATE), statements);
+        assertEquals(List.of(UPDATE), statements);
     }
 
     /** Nothing is read after losing: neither who holds it, nor whether it exists. */
@@ -58,14 +56,18 @@ class TryLockLeafTest {
         Future<OptionalLong> lost = tryLock();
         assertTrue(lost.succeeded(), String.valueOf(lost.cause()));
         assertEquals(OptionalLong.empty(), lost.result());
-        assertEquals(List.of(CHECK, UPDATE), statements);
+        assertEquals(List.of(UPDATE), statements);
     }
 
     @Test
-    void aMissingLockFailsBeforeAnythingIsWritten() {
-        lockRows = 0;
-        assertEquals(7L, assertInstanceOf(LockNotFoundException.class, tryLock().cause()).lockId());
-        assertEquals(List.of(CHECK), statements);
+    void aLockTheForeignKeyMissesIsNotFound() {
+        writeFailure = new MySQLException("a foreign key constraint fails", 1452, "23000");
+        for (Future<OptionalLong> refused : List.of(tryLock(), createLocked())) {
+            LockNotFoundException missing = assertInstanceOf(LockNotFoundException.class, refused.cause());
+            assertEquals(7L, missing.lockId());
+            assertEquals(writeFailure, missing.getCause());
+        }
+        assertEquals(List.of(UPDATE, INSERT), statements);
     }
 
     /** Locked, but without a token to fence it with: a failure, so that the caller rolls it back. */
@@ -85,36 +87,34 @@ class TryLockLeafTest {
     }
 
     @Test
-    void aNewLeafIsCreatedLockedInTwoStatements() {
+    void aNewLeafIsCreatedLockedInOneStatement() {
         assertEquals(OptionalLong.of(1), createLocked().result());
-        assertEquals(List.of(CHECK, INSERT), statements);
+        assertEquals(List.of(INSERT), statements);
     }
 
     /** Taken: empty, whoever has it, and nothing is read to find out. */
     @Test
     void anExistingLeafIsEmptyNotAFailure() {
-        insertFailure = new MySQLException("duplicate", MySqlFLockerEngine.ER_DUP_ENTRY, "23000");
+        writeFailure = new MySQLException("duplicate", MySqlFLockerEngine.ER_DUP_ENTRY, "23000");
         Future<OptionalLong> lost = createLocked();
         assertTrue(lost.succeeded(), String.valueOf(lost.cause()));
         assertEquals(OptionalLong.empty(), lost.result());
-        assertEquals(List.of(CHECK, INSERT), statements);
+        assertEquals(List.of(INSERT), statements);
     }
 
     /** Anything else rolls back: a deadlock among competitors isn't an answer. */
     @Test
-    void anotherFailureOfTheInsertIsOne() {
-        insertFailure = new MySQLException("deadlock", 1213, "40001");
-        assertEquals(insertFailure, createLocked().cause());
+    void anotherFailureIsPassedOnAsItIs() {
+        writeFailure = new MySQLException("deadlock", 1213, "40001");
+        assertEquals(writeFailure, createLocked().cause());
+        assertEquals(writeFailure, tryLock().cause());
     }
 
     @Test
-    void aNewLeafNeedsItsLockAndATransaction() {
-        lockRows = 0;
-        assertInstanceOf(LockNotFoundException.class, createLocked().cause());
-        assertEquals(List.of(CHECK), statements);
+    void aNewLeafNeedsATransaction() {
         inTransaction = false;
         assertInstanceOf(IllegalStateException.class, createLocked().cause());
-        assertEquals(List.of(CHECK), statements);
+        assertEquals(List.of(), statements);
     }
 
     private Future<OptionalLong> tryLock() {
@@ -151,20 +151,15 @@ class TryLockLeafTest {
                 values.add(params.getValue(i));
             }
             statements.add(sql + " " + values);
-            if (sql.startsWith("INSERT") && insertFailure != null) {
-                return Future.failedFuture(insertFailure);
-            }
-            return Future.succeededFuture(reply(sql.startsWith("SELECT")));
+            return writeFailure == null ? Future.succeededFuture(reply()) : Future.failedFuture(writeFailure);
         });
     }
 
-    private RowSet<?> reply(boolean select) {
+    private RowSet<?> reply() {
         return fake(RowSet.class, (proxy, method, args) -> {
             switch (method.getName()) {
-                case "size":
-                    return select ? lockRows : 0;
                 case "rowCount":
-                    return select ? 0 : updated;
+                    return updated;
                 case "property":
                     assertEquals(MySQLClient.LAST_INSERTED_ID, args[0]);
                     return lastInsertId;

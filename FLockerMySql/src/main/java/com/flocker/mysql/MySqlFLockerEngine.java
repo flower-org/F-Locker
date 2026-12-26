@@ -126,6 +126,8 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
     public static final int ER_LOCK_DEADLOCK = 1213;
     /** {@code ER_DUP_ENTRY}: a duplicate key. */
     static final int ER_DUP_ENTRY = 1062;
+    /** {@code ER_NO_REFERENCED_ROW_2}: a foreign key's row is missing. */
+    static final int ER_NO_REFERENCED_ROW = 1452;
 
     private static final String FOR_UPDATE = "FOR UPDATE";
     private static final String SHARED = "LOCK IN SHARE MODE";
@@ -318,9 +320,8 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
 
     /**
      * Locks a resource that has no children with {@code lockId}, in {@code tx}, if it's unlocked: {@link
-     * #lockResource(SqlConnection, long, long)} for a leaf, in two statements, the lock's check and one conditional
-     * {@code UPDATE}. Losing it is an expected result, not a failure: empty, nothing written, and the caller may carry
-     * on.
+     * #lockResource(SqlConnection, long, long)} for a leaf, in one statement, a conditional {@code UPDATE}. Losing it
+     * is an expected result, not a failure: empty, nothing written, and the caller may carry on.
      *
      * <p><b>The caller guarantees that the resource has no children</b>, e.g. as it never creates any: it isn't
      * checked. Locking a parent so would leave its descendants without its lock.
@@ -331,13 +332,15 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
      *
      * @return the resource's ownership generation, now that {@code lockId} holds it: with it, the token to fence
      *     with, once {@code tx} commits; or empty if a lock holds it, {@code lockId} included, or it doesn't exist.
-     *     Which of these isn't told, as that takes another read. Fails, before writing anything, with a {@link
-     *     LockNotFoundException} if the lock doesn't exist.
+     *     Which of these isn't told, as that takes another read. <b>Empty doesn't say that the lock exists</b>, which
+     *     isn't checked then. If the resource is free and the lock doesn't exist, fails with a {@link
+     *     LockNotFoundException}, with nothing written: the resource's foreign key refuses the lock, so foreign key
+     *     checks must be on. The {@code UPDATE} also keeps the lock from being deleted until {@code tx} ends.
      */
     public Future<OptionalLong> tryLockLeaf(SqlConnection tx, long resourceId, long lockId) {
         return requireTransaction(tx)
-                .flatMap(ignored -> requireLock(tx, lockId))
                 .flatMap(ignored -> tx.preparedQuery(setLeafLock).execute(Tuple.of(lockId, resourceId)))
+                .recover(error -> Future.failedFuture(missingLock(error, lockId)))
                 .flatMap(rows -> {
                     if (rows.rowCount() == 0) {
                         return Future.succeededFuture(OptionalLong.empty());
@@ -353,9 +356,9 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
 
     /**
      * Creates a resource without parents, locked with {@code lockId}, in {@code tx}, if its id is free: {@link
-     * #createResource(SqlConnection, long, List)} and {@link #tryLockLeaf} in one, in two statements, the lock's check
-     * and one {@code INSERT}. An id that's taken is an expected result, not a failure: empty, nothing written, and the
-     * caller may carry on, though {@code tx} then keeps a shared lock on the resource until it ends.
+     * #createResource(SqlConnection, long, List)} and {@link #tryLockLeaf} in one {@code INSERT}. An id that's taken
+     * is an expected result, not a failure: empty, nothing written, and the caller may carry on, though {@code tx}
+     * then keeps a shared lock on the resource until it ends.
      *
      * <p>Of transactions competing to create the resource on one server, one does: the {@code INSERT} waits for a
      * competitor's to end, and finds the id taken if it committed. Nothing is read first, so new ids landing in the
@@ -367,17 +370,17 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
      * that one may still be in use, with the same generation. The caller must know, in {@code tx}, that the id was
      * never used, or roll back.
      *
-     * @return the resource's ownership generation, 1; or empty if the resource exists, whoever holds it. Fails, before
-     *     writing anything, with a {@link LockNotFoundException} if the lock doesn't exist.
+     * @return the resource's ownership generation, 1; or empty if the resource exists, whoever holds it, and whether
+     *     {@code lockId} exists or not. If the id is free and the lock doesn't exist, fails with a {@link
+     *     LockNotFoundException}, with nothing written, as {@link #tryLockLeaf} does.
      */
     public Future<OptionalLong> createLockedLeaf(SqlConnection tx, long resourceId, long lockId) {
         return requireTransaction(tx)
-                .flatMap(ignored -> requireLock(tx, lockId))
                 .flatMap(ignored -> tx.preparedQuery(insertLockedResource).execute(Tuple.of(resourceId, lockId)))
                 .map(rows -> OptionalLong.of(1))
                 .recover(error -> isDuplicate(error)
                         ? Future.succeededFuture(OptionalLong.empty())
-                        : Future.failedFuture(error));
+                        : Future.failedFuture(missingLock(error, lockId)));
     }
 
     /**
@@ -748,6 +751,16 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
     /** The resource's INSERT found its id taken: {@link MySQLException} 1062. */
     private static boolean isDuplicate(Throwable error) {
         return error instanceof MySQLException && ((MySQLException) error).getErrorCode() == ER_DUP_ENTRY;
+    }
+
+    /**
+     * What a write of {@code lockId} into a resource failed with: a {@link LockNotFoundException} if its foreign key
+     * refused it, {@link MySQLException} 1452. The table has no other foreign key, so it's the lock that's missing.
+     */
+    private static Throwable missingLock(Throwable error, long lockId) {
+        return error instanceof MySQLException && ((MySQLException) error).getErrorCode() == ER_NO_REFERENCED_ROW
+                ? new LockNotFoundException(lockId, error)
+                : error;
     }
 
     /**

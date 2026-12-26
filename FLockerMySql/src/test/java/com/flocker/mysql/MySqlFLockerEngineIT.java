@@ -290,15 +290,25 @@ public class MySqlFLockerEngineIT {
         fenceAndMark(4L, b, 3L, 2);
     }
 
-    /** The lock is checked first: gone, it's told apart from a resource that's held. */
+    /**
+     * The lock is found missing only by locking a free resource with it. One that's held or missing is empty, as with
+     * a lock that exists.
+     */
     @Test
     void aLeafIsntLockedWithAMissingLock() throws Exception {
         long a = engine.createLock().get();
         engine.deleteLock(a).get();
         ExecutionException e = assertThrows(ExecutionException.class, () -> tryLockLeaf(4L, a));
         assertEquals(a, assertInstanceOf(LockNotFoundException.class, e.getCause()).lockId());
+        assertEquals(1452, assertInstanceOf(MySQLException.class, e.getCause().getCause()).getErrorCode());
         assertEquals(Map.of(), locks());
         assertEquals(0L, generations().get(4L));
+
+        long b = engine.createLock().get();
+        assertEquals(OptionalLong.of(1), tryLockLeaf(4L, b));
+        assertEquals(OptionalLong.empty(), tryLockLeaf(4L, a));
+        assertEquals(OptionalLong.empty(), tryLockLeaf(99L, a));
+        assertEquals(Map.of(4L, b), locks());
     }
 
     /** Losing a leaf leaves the transaction usable: the caller carries on, and commits. */
@@ -453,6 +463,9 @@ public class MySqlFLockerEngineIT {
                 LockNotFoundException.class,
                 assertThrows(ExecutionException.class, () -> createLockedLeaf(50L, a)).getCause());
         assertEquals(List.of(1L, 2L, 3L, 4L), resourceIds());
+        // The id is taken as well: that's found first
+        assertEquals(OptionalLong.empty(), createLockedLeaf(4L, a));
+        assertEquals(Map.of(), locks());
     }
 
     /** Rolled back, it leaves nothing: the next one creates it, at generation 1 again. */

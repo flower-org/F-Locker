@@ -68,12 +68,14 @@ Resources form a DAG: a resource may have several parents.
     parent of a shared descendant: unlock from the topmost locked resource, or use `unlockAll`.
 
   A resource can still be locked on its own, while its ancestors are unlocked.
-- **`tryLockLeaf(tx, id, lockId)` is a cheaper `lockResource` for a resource without children:** after checking the
-  lock, one conditional `UPDATE` takes the resource if it's unlocked. It returns the new ownership generation, or
-  empty if the resource is locked or doesn't exist. The caller guarantees that there are no children: it isn't
+- **`tryLockLeaf(tx, id, lockId)` is a cheaper `lockResource` for a resource without children:** one conditional
+  `UPDATE` takes the resource if it's unlocked. It returns the new ownership generation, or empty if the resource is
+  locked or doesn't exist. The lock isn't read first: if it's missing, the foreign key refuses the `UPDATE`, a
+  `LockNotFoundException`. So foreign key checks must be on, and an empty result doesn't say that the lock exists.
+  The caller guarantees that there are no children: it isn't
   checked, and locking a parent so would leave its descendants without its lock.
 - **`createLockedLeaf(tx, id, lockId)` creates a resource without parents already locked,** at generation 1, as
-  `createResource` then `lockResource` would leave it: after checking the lock, one `INSERT`. It returns the
+  `createResource` then `lockResource` would leave it: in one `INSERT`, which finds a missing lock the same way. It returns the
   generation, or empty if the id is taken. So a resource needn't exist before its first owner, and several may
   compete to create it: on one server, the second `INSERT` waits for the first's transaction, then finds the id taken,
   or takes it if the first rolled back. After an empty result, the caller's transaction can go on, but keeps a shared
