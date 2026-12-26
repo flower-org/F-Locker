@@ -4,3 +4,5 @@ include 'FLockerMySql'
 // flower-mysql-transactions: beside F-Locker, in Poplavok
 include 'flower-mysql-transactions'
 project(':flower-mysql-transactions').projectDir = file('../flower-mysql-transactions')
+// Vert.x's MySQL driver, with a fix that isn't released yet
+apply from: '../vertx-driver.settings.gradle'

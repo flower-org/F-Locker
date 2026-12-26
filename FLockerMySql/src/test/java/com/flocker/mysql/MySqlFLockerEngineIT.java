@@ -19,7 +19,6 @@ import com.flower.mysql.transactions.TestDatabases;
 import com.flower.mysql.transactions.TransactionEvent;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
-import io.vertx.mysqlclient.MySQLBuilder;
 import io.vertx.mysqlclient.MySQLConnectOptions;
 import io.vertx.mysqlclient.MySQLException;
 import io.vertx.sqlclient.Pool;
@@ -79,13 +78,13 @@ public class MySqlFLockerEngineIT {
         String host = System.getenv("FLOCKER_MYSQL_HOST");
         assumeTrue(host != null, "FLOCKER_MYSQL_HOST not set");
         vertx = Vertx.vertx();
-        options = new MySQLConnectOptions()
+        options = TestDatabases.cachingStatements(new MySQLConnectOptions()
                 .setHost(host)
                 .setPort(Integer.parseInt(env("FLOCKER_MYSQL_PORT", "3306")))
                 .setDatabase(env("FLOCKER_MYSQL_DATABASE", "flocker"))
                 .setUser(env("FLOCKER_MYSQL_USER", "flocker"))
-                .setPassword(env("FLOCKER_MYSQL_PASSWORD", "flocker"));
-        pool = MySQLBuilder.pool().with(new PoolOptions().setMaxSize(4)).connectingTo(options).using(vertx).build();
+                .setPassword(env("FLOCKER_MYSQL_PASSWORD", "flocker")));
+        pool = TestDatabases.pool().with(new PoolOptions().setMaxSize(4)).connectingTo(options).using(vertx).build();
         engine = new MySqlFLockerEngine(pool, TABLES);
         for (String table : List.of(PARENTHOOD, RESOURCE, LOCK, MARKER)) {
             sql("DROP TABLE IF EXISTS " + table);
@@ -194,7 +193,7 @@ public class MySqlFLockerEngineIT {
         try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
             CompletableFuture<Void> applied =
                     proxy.arm(FaultProxy.Fault.HIDDEN_ROLLBACK, "SET lock_id = ?, ownership_generation");
-            Pool proxied = MySQLBuilder.pool().with(new PoolOptions().setMaxSize(2))
+            Pool proxied = TestDatabases.pool().with(new PoolOptions().setMaxSize(2))
                     .connectingTo(TestDatabases.proxied(direct, proxy)).using(Objects.requireNonNull(vertx)).build();
             try {
                 MySqlFLockerEngine through = new MySqlFLockerEngine(proxied, TABLES);
@@ -357,7 +356,7 @@ public class MySqlFLockerEngineIT {
         for (int i = 0; i < competitors; i++) {
             lockIds.add(engine.createLock().get());
         }
-        Pool wide = MySQLBuilder.pool().with(new PoolOptions().setMaxSize(competitors))
+        Pool wide = TestDatabases.pool().with(new PoolOptions().setMaxSize(competitors))
                 .connectingTo(Objects.requireNonNull(options)).using(Objects.requireNonNull(vertx)).build();
         try {
             for (int round = 0; round < 20; round++) {
@@ -512,7 +511,7 @@ public class MySqlFLockerEngineIT {
         for (int i = 0; i < competitors; i++) {
             lockIds.add(engine.createLock().get());
         }
-        Pool wide = MySQLBuilder.pool().with(new PoolOptions().setMaxSize(competitors))
+        Pool wide = TestDatabases.pool().with(new PoolOptions().setMaxSize(competitors))
                 .connectingTo(Objects.requireNonNull(options)).using(Objects.requireNonNull(vertx)).build();
         try {
             for (long id = 100; id < 120; id++) {
@@ -1256,7 +1255,7 @@ public class MySqlFLockerEngineIT {
         if (v == null) {
             throw new IllegalStateException("not set up");
         }
-        return MySQLBuilder.pool()
+        return TestDatabases.pool()
                 .with(new PoolOptions().setMaxSize(4))
                 .withConnectHandler(connection -> connection.query("SET SESSION wsrep_sync_wait = 1").execute()
                         .onComplete(ar -> {

@@ -169,6 +169,13 @@ pool.withTransaction(tx -> engine.createLock(tx)
 - A lock can only be deleted once it holds no resources: e.g. `unlockAll(tx, lockId)`, then
   `deleteLock(tx, lockId)`, in one transaction.
 
+# Connections
+
+The caller builds the pool. Turn on the driver's prepared statement cache, which is off by default
+(`MySQLConnectOptions.setCachePreparedStatements(true)`): each statement then costs one round trip instead of two, once
+its connection has prepared it. See [flower-persistence-mysql's
+README](../flower-persistence-mysql/README.md#connections) for its limits, and for the driver it needs on Galera.
+
 # Tests
 
 `MySqlFLockerEngineIT` runs against a real MySQL or MariaDB database only when `FLOCKER_MYSQL_HOST` is set. It
@@ -185,3 +192,5 @@ lock.
 
 The Galera tests also need `FLOCKER_GALERA_HOST_2`, and `FLOCKER_GALERA_PORT_2` if its port differs: a second
 member of the same cluster as `FLOCKER_MYSQL_HOST`. Without it, they're skipped.
+
+The tests run with the prepared statement cache on; `FLOWER_IT_CACHE_STATEMENTS=0` turns it off.

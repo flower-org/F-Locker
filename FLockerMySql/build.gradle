@@ -36,9 +36,9 @@ dependencies {
     api project(':FLockerCore')
     // Its own transactions are guarded against a rollback the database doesn't report
     api project(':flower-mysql-transactions')
-    api 'io.vertx:vertx-mysql-client:4.5.38'
-    api 'io.vertx:vertx-sql-client:4.5.38'
-    api 'io.vertx:vertx-core:4.5.38'
+    api 'io.vertx:vertx-mysql-client:5.2.5'
+    api 'io.vertx:vertx-sql-client:5.2.5'
+    api 'io.vertx:vertx-core:5.2.5'
 
     annotationProcessor "org.immutables:value:2.9.2"
     annotationProcessor "com.uber.nullaway:nullaway:0.7.9"
