@@ -65,6 +65,13 @@ Resources form a DAG: a resource may have several parents.
   lock, one conditional `UPDATE` takes the resource if it's unlocked. It returns the new ownership generation, or
   empty if the resource is locked or doesn't exist. The caller guarantees that there are no children: it isn't
   checked, and locking a parent so would leave its descendants without its lock.
+- **`createLockedLeaf(tx, id, lockId)` creates a resource without parents already locked,** at generation 1, as
+  `createResource` then `lockResource` would leave it: after checking the lock, one `INSERT`. It returns the
+  generation, or empty if the id is taken. So a resource needn't exist before its first owner, and several may
+  compete to create it: on one server, the second `INSERT` waits for the first's transaction, then finds the id taken,
+  or takes it if the first rolled back. After an empty result, the caller's transaction can go on, but keeps a shared
+  lock on the resource until it ends. The caller must know that the resource never existed: creating a deleted one
+  again starts its generations over (see below).
 
 # Ownership and fencing
 
@@ -122,7 +129,8 @@ decision rests on:
 
 - `lockResource` and `unlockResource` write every resource they lock or unlock, i.e. the whole subtree, not just
   its root. If they only wrote the root, Galera would stop catching conflicts on descendants. `tryLockLeaf`
-  writes the one resource it locks.
+  writes the one resource it locks. `createLockedLeaf` inserts its row: of two members creating one resource,
+  only one commits, as both write the same key.
 - `createResource` and the delete methods increment the parents' `hierarchy_version`, so that a hierarchy change
   conflicts with a concurrent lock or unlock of the parents, and with another change under the same parent.
 - `fence` increments the resource's `fence_count`, so that the owner's transaction conflicts with a concurrent

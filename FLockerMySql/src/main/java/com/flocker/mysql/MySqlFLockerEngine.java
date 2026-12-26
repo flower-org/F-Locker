@@ -54,7 +54,8 @@ import javax.annotation.Nullable;
  *       from the topmost locked resource, or use {@code unlockAll}.</li>
  * </ul>
  * A resource can still be locked on its own, while its ancestors are unlocked. {@link #tryLockLeaf} locks one resource
- * without looking for descendants: only for resources the caller knows have none.
+ * without looking for descendants: only for resources the caller knows have none. {@link #createLockedLeaf} creates a
+ * root locked already.
  *
  * <h2>Ownership and fencing</h2>
  *
@@ -64,7 +65,8 @@ import javax.annotation.Nullable;
  * {@link #fence(SqlConnection, long, long, long)} checks them in the owner's transaction, and writes the resource's
  * row, so that the owner's transaction commits only if its ownership still holds at commit, on Galera too;
  * {@link #deleteResource(SqlConnection, long, long, long)} checks them before deleting. A resource created under a
- * locked parent starts at generation 0. Don't reuse a deleted resource's id while a token for it may still be in
+ * locked parent starts at generation 0, and one created by {@link #createLockedLeaf} at 1, as if created unlocked and
+ * then locked. Don't reuse a deleted resource's id while a token for it may still be in
  * use: its generation would start again from 0.
  *
  * <p>A token, and anything a fenced transaction did, is only real once its transaction commits:
@@ -160,6 +162,7 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
     private final String fence;
     private final String selectHeld;
     private final String insertResource;
+    private final String insertLockedResource;
     private final String insertEdge;
     private final String bumpHierarchy;
     private final String deleteParentEdges;
@@ -202,6 +205,8 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
         selectHeld = tables.render(
                 "SELECT resource_id FROM {resource} WHERE lock_id = ? ORDER BY resource_id " + FOR_UPDATE);
         insertResource = tables.render("INSERT INTO {resource} (resource_id, lock_id) VALUES (?, ?)");
+        insertLockedResource = tables.render(
+                "INSERT INTO {resource} (resource_id, lock_id, ownership_generation) VALUES (?, ?, 1)");
         insertEdge = tables.render("INSERT INTO {parenthood} (parent_resource_id, child_resource_id) VALUES (?, ?)");
         bumpHierarchy = tables.render(
                 "UPDATE {resource} SET hierarchy_version = hierarchy_version + 1 WHERE resource_id IN (%s)");
@@ -340,6 +345,35 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
                             : Future.failedFuture(new IllegalStateException("Resource " + resourceId
                                     + " was locked, but its ownership generation wasn't reported: " + generation));
                 });
+    }
+
+    /**
+     * Creates a resource without parents, locked with {@code lockId}, in {@code tx}, if its id is free: {@link
+     * #createResource(SqlConnection, long, List)} and {@link #tryLockLeaf} in one, in two statements, the lock's check
+     * and one {@code INSERT}. An id that's taken is an expected result, not a failure: empty, nothing written, and the
+     * caller may carry on, though {@code tx} then keeps a shared lock on the resource until it ends.
+     *
+     * <p>Of transactions competing to create the resource on one server, one does: the {@code INSERT} waits for a
+     * competitor's to end, and finds the id taken if it committed. Nothing is read first, so new ids landing in the
+     * same gap don't deadlock. If a competitor rolls back while several wait, all but one of them may fail with a
+     * deadlock, error 1213. On Galera, competitors on different members may both create it, and insert the same key, so
+     * only one of them commits.
+     *
+     * <p><b>It says nothing about the past:</b> an id is also free once its resource was deleted, and a token of
+     * that one may still be in use, with the same generation. The caller must know, in {@code tx}, that the id was
+     * never used, or roll back.
+     *
+     * @return the resource's ownership generation, 1; or empty if the resource exists, whoever holds it. Fails, before
+     *     writing anything, with a {@link LockNotFoundException} if the lock doesn't exist.
+     */
+    public Future<OptionalLong> createLockedLeaf(SqlConnection tx, long resourceId, long lockId) {
+        return requireTransaction(tx)
+                .flatMap(ignored -> requireLock(tx, lockId))
+                .flatMap(ignored -> tx.preparedQuery(insertLockedResource).execute(Tuple.of(resourceId, lockId)))
+                .map(rows -> OptionalLong.of(1))
+                .recover(error -> isDuplicate(error)
+                        ? Future.succeededFuture(OptionalLong.empty())
+                        : Future.failedFuture(error));
     }
 
     /**

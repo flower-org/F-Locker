@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.vertx.core.Future;
 import io.vertx.mysqlclient.MySQLClient;
+import io.vertx.mysqlclient.MySQLException;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.PreparedQuery;
 import io.vertx.sqlclient.RowSet;
@@ -22,8 +23,9 @@ import javax.annotation.Nullable;
 import org.junit.jupiter.api.Test;
 
 /**
- * {@link MySqlFLockerEngine#tryLockLeaf}'s statements, and what it makes of their replies, without a database: a
- * connection answering its two statements as told. What the database does with them is {@code
+ * {@link MySqlFLockerEngine#tryLockLeaf}'s and {@link MySqlFLockerEngine#createLockedLeaf}'s statements, and what
+ * they make of their replies, without a database: a
+ * connection answering their two statements as told. What the database does with them is {@code
  * MySqlFLockerEngineIT}'s.
  */
 class TryLockLeafTest {
@@ -32,11 +34,15 @@ class TryLockLeafTest {
             + " ownership_generation = LAST_INSERT_ID(ownership_generation + 1)"
             + " WHERE resource_id = ? AND lock_id IS NULL [7, 5]";
 
+    private static final String INSERT =
+            "INSERT INTO `resource` (resource_id, lock_id, ownership_generation) VALUES (?, ?, 1) [5, 7]";
+
     private final List<String> statements = new ArrayList<>();
     private boolean inTransaction = true;
     private int lockRows = 1;
     private int updated = 1;
     @Nullable private Long lastInsertId = 3L;
+    @Nullable private Throwable insertFailure;
 
     @Test
     void aFreeLeafIsLockedInTwoStatements() {
@@ -78,11 +84,50 @@ class TryLockLeafTest {
         assertEquals(List.of(), statements);
     }
 
+    @Test
+    void aNewLeafIsCreatedLockedInTwoStatements() {
+        assertEquals(OptionalLong.of(1), createLocked().result());
+        assertEquals(List.of(CHECK, INSERT), statements);
+    }
+
+    /** Taken: empty, whoever has it, and nothing is read to find out. */
+    @Test
+    void anExistingLeafIsEmptyNotAFailure() {
+        insertFailure = new MySQLException("duplicate", MySqlFLockerEngine.ER_DUP_ENTRY, "23000");
+        Future<OptionalLong> lost = createLocked();
+        assertTrue(lost.succeeded(), String.valueOf(lost.cause()));
+        assertEquals(OptionalLong.empty(), lost.result());
+        assertEquals(List.of(CHECK, INSERT), statements);
+    }
+
+    /** Anything else rolls back: a deadlock among competitors isn't an answer. */
+    @Test
+    void anotherFailureOfTheInsertIsOne() {
+        insertFailure = new MySQLException("deadlock", 1213, "40001");
+        assertEquals(insertFailure, createLocked().cause());
+    }
+
+    @Test
+    void aNewLeafNeedsItsLockAndATransaction() {
+        lockRows = 0;
+        assertInstanceOf(LockNotFoundException.class, createLocked().cause());
+        assertEquals(List.of(CHECK), statements);
+        inTransaction = false;
+        assertInstanceOf(IllegalStateException.class, createLocked().cause());
+        assertEquals(List.of(CHECK), statements);
+    }
+
     private Future<OptionalLong> tryLock() {
-        // Its pool is never used: the connection is the caller's
-        MySqlFLockerEngine engine =
-                new MySqlFLockerEngine(fake(Pool.class, TryLockLeafTest::unexpected));
-        return engine.tryLockLeaf(connection(), 5L, 7L);
+        return engine().tryLockLeaf(connection(), 5L, 7L);
+    }
+
+    private Future<OptionalLong> createLocked() {
+        return engine().createLockedLeaf(connection(), 5L, 7L);
+    }
+
+    /** Its pool is never used: the connection is the caller's. */
+    private static MySqlFLockerEngine engine() {
+        return new MySqlFLockerEngine(fake(Pool.class, TryLockLeafTest::unexpected));
     }
 
     private SqlConnection connection() {
@@ -106,6 +151,9 @@ class TryLockLeafTest {
                 values.add(params.getValue(i));
             }
             statements.add(sql + " " + values);
+            if (sql.startsWith("INSERT") && insertFailure != null) {
+                return Future.failedFuture(insertFailure);
+            }
             return Future.succeededFuture(reply(sql.startsWith("SELECT")));
         });
     }
