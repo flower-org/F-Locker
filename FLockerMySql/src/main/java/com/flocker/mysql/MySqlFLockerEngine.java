@@ -64,7 +64,8 @@ import javax.annotation.Nullable;
  * period of ownership: once the resource is unlocked, even if the same lock takes it again, they no longer match.
  * {@link #fence(SqlConnection, long, long, long)} checks them in the owner's transaction, and writes the resource's
  * row, so that the owner's transaction commits only if its ownership still holds at commit, on Galera too;
- * {@link #deleteResource(SqlConnection, long, long, long)} checks them before deleting. A resource created under a
+ * {@link #deleteResource(SqlConnection, long, long, long)} checks them before deleting, and {@link #deleteStandalone}
+ * as it deletes. A resource created under a
  * locked parent starts at generation 0, and one created by {@link #createLockedLeaf} at 1, as if created unlocked and
  * then locked. Don't reuse a deleted resource's id while a token for it may still be in
  * use: its generation would start again from 0.
@@ -167,6 +168,7 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
     private final String bumpHierarchy;
     private final String deleteParentEdges;
     private final String deleteResource;
+    private final String deleteStandalone;
 
     public MySqlFLockerEngine(Pool pool) {
         this(pool, FLockerTables.DEFAULT);
@@ -212,6 +214,8 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
                 "UPDATE {resource} SET hierarchy_version = hierarchy_version + 1 WHERE resource_id IN (%s)");
         deleteParentEdges = tables.render("DELETE FROM {parenthood} WHERE child_resource_id = ?");
         deleteResource = tables.render("DELETE FROM {resource} WHERE resource_id = ?");
+        deleteStandalone = tables.render(
+                "DELETE FROM {resource} WHERE resource_id = ? AND lock_id = ? AND ownership_generation = ?");
     }
 
     // ---- Each in a transaction of its own ----
@@ -525,6 +529,31 @@ public class MySqlFLockerEngine implements FLockerEngine<Long, Long> {
      */
     public Future<Void> deleteUnlockedResource(SqlConnection tx, long resourceId) {
         return delete(tx, resourceId, null, null);
+    }
+
+    /**
+     * {@link #deleteResource(SqlConnection, long, long, long)}, in one statement instead of five, for a resource
+     * without parents and children: a {@code DELETE} of the resource if {@code lockId} still holds it, in the period
+     * of ownership {@code ownershipGeneration} identifies. Fails, with nothing written, with an {@link
+     * OwnershipLostException} if it doesn't: the resource was unlocked since, or taken by another lock, or doesn't
+     * exist. Which of these isn't told, as that takes another read.
+     *
+     * <p><b>The caller guarantees that the resource has no parents and no children</b>, e.g. as it never creates any.
+     * It isn't checked first, but the foreign keys of the edges refuse the {@code DELETE} of a resource that has one:
+     * it then fails with the database's error 1451, a {@link MySQLException}, as it is. So foreign key checks must be
+     * on.
+     *
+     * <p>Like a fence, the deletion holds at commit: on Galera, if another member releases the resource while
+     * {@code tx} is open, whichever of the two commits second fails, with error 1213.
+     */
+    public Future<Void> deleteStandalone(
+            SqlConnection tx, long resourceId, long lockId, long ownershipGeneration) {
+        return requireTransaction(tx)
+                .flatMap(ignored -> tx.preparedQuery(deleteStandalone)
+                        .execute(Tuple.of(resourceId, lockId, ownershipGeneration)))
+                .flatMap(rows -> rows.rowCount() == 1
+                        ? Future.succeededFuture()
+                        : Future.failedFuture(new OwnershipLostException(resourceId, lockId, ownershipGeneration)));
     }
 
     /**

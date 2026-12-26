@@ -47,6 +47,9 @@ Resources form a DAG: a resource may have several parents.
   - `deleteResource(tx, id, lockId, ownershipGeneration)` deletes a resource its owner holds: in that period of
     ownership (see [Ownership and fencing](#ownership-and-fencing)). A stale owner can't delete a resource released
     since, even if the same lock took it again.
+  - `deleteStandalone(tx, id, lockId, ownershipGeneration)` does the same in one `DELETE`, for a resource without
+    parents and children. The caller guarantees that there are none: if there are, the foreign keys refuse it, with
+    the database's error 1451. A missing resource is an `OwnershipLostException` too.
   - `deleteResource(tx, id, lockId)` deletes a resource held by that lock, whatever its generation: e.g. a cleanup
     of what a lock holds.
   - `deleteUnlockedResource(tx, id)` deletes an unlocked resource.
@@ -101,7 +104,8 @@ their own, and the COMMIT succeeds with nothing to commit. F-Locker's own transa
   row stays locked until the transaction ends, so a release waits for it. On Galera, another member can release the
   resource while the transaction is open, as row locks don't reach it, but the release writes the same row, so
   whichever of the two commits second fails, with error 1213.
-- `deleteResource(tx, id, lockId, ownershipGeneration)` checks the same, for an owner deleting what it owns.
+- `deleteResource(tx, id, lockId, ownershipGeneration)` and `deleteStandalone` check the same, for an owner deleting
+  what it owns.
 - A resource's descendants are fenced separately, with their own generations. A resource created under a locked
   parent starts at generation 0, in the parent's lock.
 - Don't reuse a deleted resource's id while a token for it may still be in use: its generation would start again
@@ -135,7 +139,8 @@ decision rests on:
   its root. If they only wrote the root, Galera would stop catching conflicts on descendants. `tryLockLeaf`
   writes the one resource it locks. `createLockedLeaf` inserts its row: of two members creating one resource,
   only one commits, as both write the same key.
-- `createResource` and the delete methods increment the parents' `hierarchy_version`, so that a hierarchy change
+- `createResource` and the delete methods increment the parents' `hierarchy_version` (`deleteStandalone` has no
+  parents to increment), so that a hierarchy change
   conflicts with a concurrent lock or unlock of the parents, and with another change under the same parent.
 - `fence` increments the resource's `fence_count`, so that the owner's transaction conflicts with a concurrent
   unlock or transfer. An `UPDATE` that changes nothing wouldn't do: InnoDB leaves an unchanged row out of the write

@@ -587,6 +587,7 @@ public class MySqlFLockerEngineIT {
                     c -> engine.createResource(c, 5L, List.of(3L)),
                     c -> engine.deleteResource(c, 3L, lock),
                     c -> engine.deleteResource(c, 3L, lock, 0L),
+                    c -> engine.deleteStandalone(c, 4L, lock, 0L),
                     c -> engine.deleteUnlockedResource(c, 3L),
                     c -> engine.fence(c, 1L, lock, 0L));
             for (Function<SqlConnection, Future<?>> call : calls) {
@@ -857,6 +858,62 @@ public class MySqlFLockerEngineIT {
         engine.deleteResource(4L, a, current).get();
         engine.deleteResource(3L, a).get();
         assertEquals(List.of(1L, 2L), resourceIds());
+    }
+
+    /** One conditional DELETE: only in the owner's period of ownership, and undone with its transaction. */
+    @Test
+    void aStandaloneDeleteHoldsOnlyForItsOwnership() throws Exception {
+        long a = engine.createLock().get();
+        long b = engine.createLock().get();
+        await(pool.withTransaction(tx -> engine.createResource(tx, 5L, List.of())));
+        long stale = generationOf(engine.lockResource(5L, a).get(), 5L);
+        engine.unlockAll(a).get();
+        long current = generationOf(engine.lockResource(5L, a).get(), 5L);
+
+        // Refused, with nothing written: the caller carries on
+        await(pool.withTransaction(tx -> refusedStandalone(tx, 5L, a, stale)
+                .flatMap(ignored -> refusedStandalone(tx, 5L, b, current))
+                .flatMap(ignored -> refusedStandalone(tx, 99L, a, current))
+                .flatMap(ignored -> tx.query("INSERT INTO " + MARKER + " VALUES (1)").execute())));
+        assertEquals(1L, count(MARKER));
+        assertEquals(List.of(1L, 2L, 3L, 4L, 5L), resourceIds());
+
+        // Rolled back: the resource is as it was, and its token still good
+        assertFailsWith(IllegalArgumentException.class, pool.withTransaction(
+                        tx -> engine.deleteStandalone(tx, 5L, a, current)
+                                .flatMap(ignored -> Future.failedFuture(new IllegalArgumentException("roll back"))))
+                .toCompletionStage().toCompletableFuture());
+        await(pool.withTransaction(tx -> engine.fence(tx, 5L, a, current)));
+
+        await(pool.withTransaction(tx -> engine.deleteStandalone(tx, 5L, a, current)));
+        assertEquals(List.of(1L, 2L, 3L, 4L), resourceIds());
+    }
+
+    private Future<Void> refusedStandalone(SqlConnection tx, long resourceId, long lockId, long generation) {
+        return engine.deleteStandalone(tx, resourceId, lockId, generation).transform(ar -> {
+            OwnershipLostException lost = assertInstanceOf(OwnershipLostException.class, ar.cause());
+            assertEquals(resourceId, lost.resourceId());
+            return Future.succeededFuture();
+        });
+    }
+
+    /** A resource with an edge, to a child or to a parent: the foreign keys refuse, and it stays, with its edges. */
+    @Test
+    void aStandaloneDeleteOfAResourceWithAnEdgeIsRefused() throws Exception {
+        long a = engine.createLock().get();
+        await(pool.withTransaction(tx -> engine.createResource(tx, 5L, List.of())));
+        await(pool.withTransaction(tx -> engine.createResource(tx, 6L, List.of(5L))));
+        List<FResource<Long>> locked = engine.lockResource(5L, a).get();
+        for (long resourceId : List.of(5L, 6L)) {
+            ExecutionException refused = assertFailsWith(MySQLException.class, pool.withTransaction(
+                            tx -> engine.deleteStandalone(tx, resourceId, a, generationOf(locked, resourceId)))
+                    .toCompletionStage().toCompletableFuture());
+            assertEquals(1451, ((MySQLException) refused.getCause()).getErrorCode());
+        }
+        assertEquals(List.of(1L, 2L, 3L, 4L, 5L, 6L), resourceIds());
+        // The edge is still there: the generic delete refuses the parent
+        assertFailsWith(HierarchyConflictException.class,
+                engine.deleteResource(5L, a, generationOf(locked, 5L)));
     }
 
     /** A release waits for a fenced transaction to end; a fence after a release fails. */

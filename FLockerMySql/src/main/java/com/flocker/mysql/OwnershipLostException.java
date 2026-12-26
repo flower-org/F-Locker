@@ -1,8 +1,8 @@
 package com.flocker.mysql;
 
 /**
- * Thrown by {@link MySqlFLockerEngine#fence}, and by the {@code deleteResource} that takes a generation, when a lock
- * no longer holds a resource in the period of ownership its generation identifies: the resource was unlocked since,
+ * Thrown by {@link MySqlFLockerEngine#fence}, {@link MySqlFLockerEngine#deleteStandalone}, and the {@code
+ * deleteResource} that takes a generation, when a lock no longer holds a resource in the period of ownership its generation identifies: the resource was unlocked since,
  * or taken by another lock, or deleted. Thrown before anything is written.
  */
 public class OwnershipLostException extends RuntimeException {
