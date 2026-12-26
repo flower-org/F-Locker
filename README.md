@@ -32,6 +32,10 @@ from [`flocker-schema.sql`](FLockerMySql/src/main/resources/com/flocker/mysql/fl
 `parenthood` columns reference `resource`, and `resource` also has `hierarchy_version`, `ownership_generation` and
 `fence_count` columns, described below.
 
+A query of your own can join your rows with who holds them, without naming these columns:
+`FLockerTables.resourceJoin("r")` gives the table, its columns and the conditions "unlocked" and "locked by". Use it
+for reading only, and take, check and give up locks through `MySqlFLockerEngine`.
+
 # The hierarchy
 
 Resources form a DAG: a resource may have several parents.

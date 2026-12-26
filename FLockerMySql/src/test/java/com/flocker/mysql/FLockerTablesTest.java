@@ -34,6 +34,24 @@ public class FLockerTablesTest {
                 prefixed.render("SELECT * FROM {resource} JOIN {lock}"));
     }
 
+    @Test
+    void anotherModulesQueryCanJoinTheResourceTable() {
+        ResourceJoin r = FLockerTables.of("lock", "db.flows", "parenthood").resourceJoin("r");
+        assertEquals("`db`.`flows` r", r.table());
+        assertEquals("r.resource_id", r.resourceId());
+        assertEquals("r.ownership_generation", r.ownershipGeneration());
+        assertEquals("r.lock_id IS NULL", r.isUnlocked());
+        assertEquals("r.lock_id = ?", r.isLockedBy());
+        // The columns it names are the table's
+        String create = FLockerTables.DEFAULT.createStatements().get(1);
+        for (String column : List.of("resource_id", "ownership_generation", "lock_id")) {
+            assertTrue(create.contains("\n  " + column + " ") || create.contains("\n    " + column + " "), create);
+        }
+        for (String bad : List.of("", "1r", "r r", "r`", "r;", "x".repeat(65))) {
+            assertThrows(IllegalArgumentException.class, () -> FLockerTables.DEFAULT.resourceJoin(bad), bad);
+        }
+    }
+
     /** Foreign key names generated from the resource and parenthood tables, e.g. {@code <table>_ibfk_1}, must fit. */
     @Test
     void referencingTableNamesLeaveRoomForForeignKeyNames() {

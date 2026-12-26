@@ -125,6 +125,16 @@ public final class FLockerTables {
         return statements;
     }
 
+    /**
+     * The resource table under {@code alias}, for another module's query to join. The alias is put into SQL as it is,
+     * unquoted, so it mustn't be a reserved word: that isn't checked, and the query would fail.
+     *
+     * @throws IllegalArgumentException if the alias isn't letters, digits and {@code _}, not starting with a digit
+     */
+    public ResourceJoin resourceJoin(String alias) {
+        return new ResourceJoin(quote(resource), alias);
+    }
+
     /** Replaces {@code {lock}}, {@code {resource}} and {@code {parenthood}} in {@code template} with quoted names. */
     String render(String template) {
         return template
